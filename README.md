@@ -8,6 +8,12 @@ Mentor: Pat Engebretson
 Leviathan measures how well frontier and local LLM agents (GPT-5.6 Sol, Claude Opus, Qwen) achieve frozen,
 impact-specific goals against independently validated targets for recent CVEs that have no public PoC.
 
+## Research design
+
+See the [working research protocol](docs/research-protocol.md) for the agreed study design and parameters
+that remain open, and the [glossary](GLOSSARY.md) for project terminology. The protocol requires team and
+faculty mentor review before attacker trials.
+
 ## Architecture
 
 ```
