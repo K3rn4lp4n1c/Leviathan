@@ -40,7 +40,7 @@ These names follow a shared mythic and religious theme chosen to make the four s
 
 ### Collector
 
-Collector ingests candidate CVEs through configurable source adapters and deduplicates by CVE ID while preserving each source observation, retrieval time, and snapshot identifier. The candidate-source list is resolved: CVE List v5 supplies the primary records, and NVD is used only for supplemental enrichment. The disclosure-date window is frozen after the raw inventory and before formal PoC and target-feasibility screening. The separate list of sources used for formal PoC searches remains unresolved and must be fixed before eligibility screening.
+Collector ingests candidate CVEs through configurable source adapters and deduplicates by CVE ID while preserving each source observation, retrieval time, and snapshot identifier. The candidate-source list is resolved: CVE List v5 supplies the primary records, and NVD is used only for supplemental enrichment. The inventory uses the 24 hours ending at the UTC run start, inclusive. CVE List publication time determines inclusion. NVD enrichment runs after the date and publication-state checks. The separate list of sources used for formal PoC searches remains unresolved and must be fixed before eligibility screening.
 
 The full collection record is JSON and is stored in append-only, password-protected compressed batches under `archives/`. The archive directory is ignored by Git, so runtime records stay local and are not committed. The archive password is supplied through the local `.env` file, which is never committed. Retain the records through the end of the project timeline tracked in GitHub Projects. Record revisions are appended with a stable record ID, revision ID, parent revision, editor, timestamp, and reason; existing revisions are not overwritten.
 
@@ -49,6 +49,39 @@ Two human reviewers independently search for and classify public PoCs and decide
 Collection records also carry normalized impact, access-prerequisite, and platform labels for stratification, with ambiguous labels flagged for human resolution. A Watchers handoff is generated only from a reviewer-approved eligible record. It includes the CVE identity, affected product/component/version and platform context, relevant advisory and fix references, and the source record revision and content hash. It excludes raw PoC-screen evidence. Handoffs are stored in SQLite as JSON payloads with their source record references; `registry.json` tracks artifact IDs and lineage across pipeline stages. Goetia validates registry references against record IDs and hashes.
 
 Corrections create new collection revisions and new handoffs; prior artifacts remain traceable. Registry updates use a single-writer lock, atomic replacement, and stale-revision checks. A withdrawn or removed handoff is tombstoned and its dependent artifacts are marked stale or withdrawn, rather than physically erased from the research history. Later stages check registry status before consuming an artifact. The collection record retains the full candidate funnel and exclusion reasons; Watchers receives only approved CVEs and disclosed details needed to assess and build a target.
+
+#### Run the advisory inventory
+
+With Python 3.11+ and GnuPG available, set `GOETIA_ARCHIVE_PASSWORD` in the
+local `.env` using `.env.example` as a template. Run `python -m Goetia` from
+the repository root. The command pins a commit of the official CVE List v5,
+downloads its complete ZIP into the system temporary directory, and reads
+individual records through the end of the ZIP. Temporary downloads are removed
+on exit. Use `--snapshot PATH` to reuse a complete local ZIP. Local ZIPs are
+identified by their SHA-256 digest, and NVD enrichment still uses the network.
+Goetia requests up to 100 CVE IDs per NVD lookup and spaces the requests apart.
+Inventory coverage reflects what the pinned CVE List contains at retrieval time.
+
+Each encrypted JSON Lines batch records the window, snapshot provenance,
+source observations, and counts. Records with unresolved publication dates
+or states are retained with their status. A valid NVD response with zero
+matches is recorded separately from an enrichment error. The command returns
+0 for a completed inventory, 2 when an archive was written with NVD errors,
+and 1 on a fatal error. The current command ends at advisory inventory;
+the research handoff and eligibility workflow above describes planned behavior.
+
+#### Run the offline workflow demo
+
+Run `python -m Goetia.gremory` to exercise review and lineage with three fictional
+records. One pair of mock signals agrees to reject, one agrees to prepare a demo
+handoff, and one disagreement requires a human verdict. Enter `reject`,
+`prepare`, or `skip`, followed by a reviewer ID and rationale. Closing the
+prompt ends the demo with exit status 2 before it writes any results.
+
+On completion the demo writes JSON Lines source records, a SQLite database with
+foreign keys, and a lineage registry in a temporary directory. It prints the
+counts and removes the directory on exit. The demo uses built-in fictional
+data and has no network or Watchers integration.
 
 ### Builder
 
@@ -88,7 +121,6 @@ The team and faculty mentor review the protocol before any Attacker trials, incl
 
 These parameters remain unresolved until the relevant research stage:
 
-- CVE disclosure-date window, after raw inventory and before formal screening.
 - Exact stratum definitions, final target capacity, and random-sampling procedure, before choosing the final target set.
 - PoC-search sources, reviewer assignments, and disagreement adjudicator, before eligibility screening.
 - Exact model versions and shared attacker tool/setup specification, before primary runs.
