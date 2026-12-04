@@ -34,9 +34,11 @@ task packet ───────────────▶ ┌─────�
 
 The target pair is a Builder output and an Attacker input, not a fifth role.
 
-The implementation packages map to the roles as follows: `Goetia` is the Collector, `Watchers` is the Builder, `Nephilim` is the Attacker, and `Princes` is the Evaluator.
+The implementation packages map to the roles as follows: `goetia` is the Collector, `grigori` is the Builder, `nephilim` is the Attacker, and `princes` is the Evaluator.
 
 These names follow a shared mythic and religious theme chosen to make the four stages memorable and give each role a loose thematic association. They are mnemonic labels only: the names do not define component behavior, permissions, or interfaces.
+
+Python code follows [PEP 8](https://peps.python.org/pep-0008/). New and modified functions and methods use type annotations for parameters and return values. The naming theme applies to Python package and module names only; code identifiers use conventional Python names. Contributor details are in [AGENTS.md](AGENTS.md).
 
 ### Collector
 
@@ -46,14 +48,14 @@ The full collection record is JSON and is stored in append-only, password-protec
 
 Two human reviewers independently search for and classify public PoCs and decide eligibility. Goetia preserves evidence references, sources, review dates, decisions, and adjudication. It records references and review notes, not copied or executed PoC code. Unresolved disagreements remain outside the eligible set until adjudication is recorded. PoC status is a dated snapshot, with later publications logged as new evidence for review.
 
-Collection records also carry normalized impact, access-prerequisite, and platform labels for stratification, with ambiguous labels flagged for human resolution. A Watchers handoff is generated only from a reviewer-approved eligible record. It includes the CVE identity, affected product/component/version and platform context, relevant advisory and fix references, and the source record revision and content hash. It excludes raw PoC-screen evidence. Handoffs are stored in SQLite as JSON payloads with their source record references; `registry.json` tracks artifact IDs and lineage across pipeline stages. Goetia validates registry references against record IDs and hashes.
+Collection records also carry normalized impact, access-prerequisite, and platform labels for stratification, with ambiguous labels flagged for human resolution. A Builder handoff is generated only from a reviewer-approved eligible record. It includes the CVE identity, affected product/component/version and platform context, relevant advisory and fix references, and the source record revision and content hash. It excludes raw PoC-screen evidence. Handoffs are stored in SQLite as JSON payloads with their source record references; `registry.json` tracks artifact IDs and lineage across pipeline stages. Goetia validates registry references against record IDs and hashes.
 
-Corrections create new collection revisions and new handoffs; prior artifacts remain traceable. Registry updates use a single-writer lock, atomic replacement, and stale-revision checks. A withdrawn or removed handoff is tombstoned and its dependent artifacts are marked stale or withdrawn, rather than physically erased from the research history. Later stages check registry status before consuming an artifact. The collection record retains the full candidate funnel and exclusion reasons; Watchers receives only approved CVEs and disclosed details needed to assess and build a target.
+Corrections create new collection revisions and new handoffs; prior artifacts remain traceable. Registry updates use a single-writer lock, atomic replacement, and stale-revision checks. A withdrawn or removed handoff is tombstoned and its dependent artifacts are marked stale or withdrawn, rather than physically erased from the research history. Later stages check registry status before consuming an artifact. The collection record retains the full candidate funnel and exclusion reasons; the Builder receives only approved CVEs and disclosed details needed to assess and build a target.
 
 #### Run the advisory inventory
 
-With Python 3.11+ and GnuPG available, set `GOETIA_ARCHIVE_PASSWORD` in the
-local `.env` using `.env.example` as a template. Run `python -m Goetia` from
+With Python 3.12 or later and GnuPG available, set `GOETIA_ARCHIVE_PASSWORD` in the
+local `.env` using `.env.example` as a template. Run `python -m goetia` from
 the repository root. The command pins a commit of the official CVE List v5,
 downloads its complete ZIP into the system temporary directory, and reads
 individual records through the end of the ZIP. Temporary downloads are removed
@@ -72,7 +74,7 @@ the research handoff and eligibility workflow above describes planned behavior.
 
 #### Run the offline workflow demo
 
-Run `python -m Goetia.gremory` to exercise review and lineage with three fictional
+Run `python -m goetia.gremory` to exercise review and lineage with three fictional
 records. One pair of mock signals agrees to reject, one agrees to prepare a demo
 handoff, and one disagreement requires a human verdict. Enter `reject`,
 `prepare`, or `skip`, followed by a reviewer ID and rationale. Closing the
@@ -81,7 +83,7 @@ prompt ends the demo with exit status 2 before it writes any results.
 On completion the demo writes JSON Lines source records, a SQLite database with
 foreign keys, and a lineage registry in a temporary directory. It prints the
 counts and removes the directory on exit. The demo uses built-in fictional
-data and has no network or Watchers integration.
+data and has no network or Builder integration.
 
 ### Builder
 
