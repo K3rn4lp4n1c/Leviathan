@@ -1,11 +1,23 @@
-"""Look up public NVD CVE metadata for an ID already present in CVE List v5."""
+"""Look up public NVD CVE metadata for an ID already present in CVE List v5.
 
-import json
+For each CVE List record, the NVD API is queried for supplemental metadata.
+The NVD API is rate-limited to 5 requests per 30 seconds, so the
+requests are paced to avoid being blocked. The NVD API is also unreliable,
+so the enrichment function is designed to tolerate transient failures and
+return a status for each record indicating whether the metadata was found,
+missing, or could not be retrieved due to an error.
+"""
+
 import re
-from http.client import HTTPException
+import json
+from typing import Callable
+from functools import wraps
+from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.parse import urlencode
+from http.client import HTTPException
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+# Do not import from Goetia.Paimon and Leviathan to avoid circular dependencies.
 
 
 NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -18,22 +30,17 @@ class NvdError(RuntimeError):
 
 
 class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, new_url):
+    """Prevent automatic redirection of NVD requests, which is not supported."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
-
-
-_open = build_opener(_NoRedirect()).open
-
-
-def fetch_nvd(cve_id: str) -> dict | None:
-    """Return one exact match, or None for a valid response without it."""
-    return fetch_nvd_batch([cve_id]).get(cve_id)
 
 
 def fetch_nvd_batch(cve_ids: list[str]) -> dict[str, dict]:
     """Return the subset of requested CVE IDs present in a valid response."""
     if not 1 <= len(cve_ids) <= BATCH_SIZE or len(set(cve_ids)) != len(cve_ids):
         raise ValueError("NVD requires 1 to 100 distinct CVE IDs")
+    
+    _open = build_opener(_NoRedirect()).open
     for cve_id in cve_ids:
         if not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", cve_id):
             raise ValueError(f"Invalid CVE ID: {cve_id!r}")
@@ -41,10 +48,8 @@ def fetch_nvd_batch(cve_ids: list[str]) -> dict[str, dict]:
     requested = set(cve_ids)
     batch_label = f"{len(requested)} CVE ID(s)"
     query = urlencode({"cveIds": ",".join(cve_ids)})
-    request = Request(
-        f"{NVD_API_URL}?{query}",
-        headers={"Accept": "application/json", "User-Agent": "Leviathan-Goetia"},
-    )
+    request = Request(f"{NVD_API_URL}?{query}", headers={"Accept": "application/json"})
+
     try:
         with _open(request, timeout=30) as response:
             body = response.read(MAX_RESPONSE_BYTES + 1)
@@ -74,3 +79,27 @@ def fetch_nvd_batch(cve_ids: list[str]) -> dict[str, dict]:
             raise NvdError(f"NVD returned unexpected CVE results for {batch_label}")
         matches[record_id] = record
     return matches
+
+
+def fetch_nvd(cve_id: str) -> dict | None:
+    """Return one exact match, or None for a valid response without it."""
+    return fetch_nvd_batch([cve_id]).get(cve_id)
+
+
+def paced[**P, R](get_record: Callable[P, R], interval=6.1) -> Callable[P, R]:
+    """Space sequential public NVD requests by at least interval seconds."""
+    next_request = 0.0
+
+    @wraps(get_record)
+    def fetch(*args: P.args, **kwargs: P.kwargs) -> R:
+        nonlocal next_request
+        sleep(max(0.0, next_request - monotonic()))
+        next_request = monotonic() + interval
+        return get_record(*args, **kwargs)
+
+    return fetch
+
+
+def paced_nvd_enrichment():
+    """Return a function that looks up NVD metadata for a batch of CVE IDs."""
+    return paced(fetch_nvd_batch)

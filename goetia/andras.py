@@ -1,12 +1,20 @@
-"""Read complete, pinned snapshots of the official CVE List v5 repository."""
+"""Read complete, pinned snapshots of the official CVE List v5 repository.
 
-import hashlib
-import json
+Snapshots are downloaded from GitHub and verified by their commit SHA.
+The CVE List v5 records are extracted from the ZIP and validated for
+completeness, uniqueness, and integrity. The records are then enriched with
+metadata from the NVD API and published to a private archive in batches.
+"""
+
 import re
+import json
 import shutil
+import hashlib
 from pathlib import Path
-from urllib.request import Request, urlopen
 from zipfile import ZipFile
+from urllib.request import Request, urlopen
+# Do not import from Goetia and Leviathan to avoid circular dependencies.
+
 
 COMMIT_URL = "https://api.github.com/repos/CVEProject/cvelistV5/commits/main"
 ARCHIVE_URL = "https://codeload.github.com/CVEProject/cvelistV5/zip/"
@@ -16,7 +24,7 @@ MAX_RECORD_BYTES = 16 * 1024 * 1024
 
 def download_snapshot(destination: Path) -> str:
     """Resolve main once and download a ZIP addressed by its commit SHA."""
-    request = Request(COMMIT_URL, headers={"User-Agent": "Leviathan-Goetia"})
+    request = Request(COMMIT_URL)
     with urlopen(request, timeout=60) as response:
         commit = json.load(response)["sha"]
     if not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit):

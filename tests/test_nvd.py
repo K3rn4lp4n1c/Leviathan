@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from Goetia.astaroth import NVD_API_URL, NvdError, fetch_nvd
+from goetia.dantalion import NVD_API_URL, NvdError, fetch_nvd
 
 
 class NvdTests(unittest.TestCase):

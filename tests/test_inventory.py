@@ -12,9 +12,9 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
-from Goetia.__main__ import main
-from Goetia.abaddon import read_batch
-from Goetia.azazel import ARCHIVE_URL, COMMIT_URL, download_snapshot, snapshot_digest
+from goetia.__main__ import main
+from goetia.astaroth import read_batch
+from goetia.andras import ARCHIVE_URL, COMMIT_URL, download_snapshot, snapshot_digest
 
 
 def add_record(snapshot, number, published, state="PUBLISHED", bucket="9xxx"):

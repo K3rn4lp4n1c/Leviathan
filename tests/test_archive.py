@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from Goetia.abaddon import ArchiveError, read_batch, write_batch
+from goetia.astaroth import ArchiveError, read_batch, write_batch
 
 
 @unittest.skipUnless(shutil.which("gpg"), "GnuPG is required")

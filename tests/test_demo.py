@@ -7,7 +7,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from Goetia.gremory import ReviewPending, run_demo
+from goetia.gremory import ReviewPending, run_demo
 
 
 class DemoTest(unittest.TestCase):
