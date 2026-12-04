@@ -9,8 +9,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from goetia.andras import download_snapshot
-from goetia.astaroth import collect, read_batch
+from goetia.astaroth import collect
 from goetia.dantalion import paced_nvd_enrichment
+from goetia.vepar import (
+    REGISTRY_NAME,
+    Inventory,
+    batch_metadata,
+    discover_batches,
+    latest_batch,
+    load_registry,
+    open_inventory,
+    parse_timestamp,
+    registry_lock,
+    save_registry,
+)
 
 
 PASSWORD_KEY = "GOETIA_ARCHIVE_PASSWORD"
@@ -45,50 +57,61 @@ def suppress_stdout(condition: bool) -> Generator[None, None, None]:
 
 
 def main(
-    args: dict[str, str | None], verbose: bool = True
-) -> tuple[dict, list[dict], dict] | None:
-    """Return the inventory header, CVE rows, and summary, or None on error."""
-    end = datetime.now(UTC)
-    expiry = end - timedelta(days=ACTIVE_WINDOW)
+    args: dict[str, str | None] | None = None, verbose: bool = True
+) -> Inventory | None:
+    """Read the newest active batch or collect a replacement if it expired."""
+    options = args or {}
+    directory = Path(options.get("archive_dir") or "archives")
+    snapshot_arg = options.get("snapshot")
 
     try:
-        with suppress_stdout(verbose):
+        with suppress_stdout(verbose), registry_lock(directory):
+            end = datetime.now(UTC)
+            expiry = end - timedelta(days=ACTIVE_WINDOW)
             password = read_password()
-            archive_dir = Path(args["archive_dir"] or "archives")
-            archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            files = (f for f in archive_dir.iterdir() if f.is_file())
-            archive = max(files, key=lambda f: f.stat().st_mtime, default=None)
-            if archive is None or archive.stat().st_mtime < expiry.timestamp():
-                with TemporaryDirectory() as temporary:
-                    snapshot_arg = args.get("snapshot")
-                    snapshot = Path(snapshot_arg) if snapshot_arg else None
-                    commit = None
-                    retrieved_at = None
-                    if snapshot is None:
-                        snapshot = Path(temporary) / "cvelist.zip"
-                        commit = download_snapshot(snapshot)
-                        retrieved_at = datetime.now(UTC)
-                    collection = collect(
-                        snapshot,
-                        archive_dir,
-                        password,
-                        end=end,
-                        commit=commit,
-                        retrieved_at=retrieved_at,
-                        enrich=paced_nvd_enrichment(),
-                    )
-                    archive = Path(collection["archive"])
-
-            rows = read_batch(archive, password)
+            batches = load_registry(directory)
+            known_count = len(batches)
+            discover_batches(directory, batches, password)
             if (
-                len(rows) < 2
-                or rows[0].get("type") != "inventory"
-                or rows[-1].get("type") != "summary"
-                or not isinstance(rows[-1].get("counts"), dict)
+                len(batches) != known_count
+                or not (directory / REGISTRY_NAME).exists()
             ):
-                raise ValueError(f"Invalid inventory header or summary in {archive}")
-            header, *records, summary = rows
-            return header, records, summary
+                save_registry(directory, batches)
+
+            latest = latest_batch(directory, batches)
+            if snapshot_arg is None and latest is not None:
+                batch_id, batch = latest
+                if parse_timestamp(batch["collected_at"]) >= expiry:
+                    archive = directory / batch["archive"]
+                    inventory = open_inventory(archive, password)
+                    if batch_metadata(archive, inventory[0]) != (batch_id, batch):
+                        raise ValueError(f"Registry metadata differs from {archive}")
+                    return inventory
+
+            with TemporaryDirectory() as temporary:
+                commit = None
+                retrieved_at = None
+                if snapshot_arg is None:
+                    snapshot = Path(temporary) / "cvelist.zip"
+                    commit = download_snapshot(snapshot)
+                    retrieved_at = datetime.now(UTC)
+                else:
+                    snapshot = Path(snapshot_arg)
+                collection = collect(
+                    snapshot,
+                    directory,
+                    password,
+                    end=end,
+                    commit=commit,
+                    retrieved_at=retrieved_at,
+                    enrich=paced_nvd_enrichment(),
+                )
+            archive = Path(collection["archive"])
+            inventory = open_inventory(archive, password)
+            batch_id, batch = batch_metadata(archive, inventory[0])
+            batches[batch_id] = batch
+            save_registry(directory, batches)
+            return inventory
     except Exception as exc:
         print(f"Goetia: {exc}", file=sys.stderr)
         return None
