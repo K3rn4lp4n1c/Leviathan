@@ -67,10 +67,12 @@ Inventory coverage reflects what the pinned CVE List contains at retrieval time.
 Each encrypted JSON Lines batch records the window, snapshot provenance,
 source observations, and counts. Records with unresolved publication dates
 or states are retained with their status. A valid NVD response with zero
-matches is recorded separately from an enrichment error. The command returns
-0 for a completed inventory, 2 when an archive was written with NVD errors,
-and 1 on a fatal error. The current command ends at advisory inventory;
-the research handoff and eligibility workflow above describes planned behavior.
+matches is recorded separately from an enrichment error. The command prints
+the header, a preview of up to one CVE record, and the summary for both new
+and reused batches. It returns 0 if the batch contains no NVD errors, 2 if
+the batch contains NVD errors, and 1 on a fatal error. The current command
+ends at advisory inventory. The research handoff and eligibility workflow
+above describes planned behavior.
 
 #### Run the offline workflow demo
 
