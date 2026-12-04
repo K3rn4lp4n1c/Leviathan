@@ -1,22 +1,32 @@
-"""Apply the inventory window and write source observations to an archive."""
+"""Load an existing inventory batch or collect and open a fresh batch."""
 
 import os
 import sys
-import json
-from pathlib import Path
-from zipfile import BadZipFile
-from datetime import UTC, datetime, timedelta
 from collections.abc import Generator
-from tempfile import TemporaryDirectory
 from contextlib import contextmanager, redirect_stdout
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from goetia.andras import download_snapshot
+from goetia.astaroth import collect
 from goetia.dantalion import paced_nvd_enrichment
-from goetia.astaroth import ArchiveError, collect, read_batch
+from goetia.vepar import (
+    REGISTRY_NAME,
+    Inventory,
+    batch_metadata,
+    discover_batches,
+    latest_batch,
+    load_registry,
+    open_inventory,
+    parse_timestamp,
+    registry_lock,
+    save_registry,
+)
 
 
 PASSWORD_KEY = "GOETIA_ARCHIVE_PASSWORD"
-ACTIVE_WINDOW = 7 # days
+ACTIVE_WINDOW = 7  # days
 
 
 def read_password(path_str: str = ".env") -> str:
@@ -45,39 +55,63 @@ def suppress_stdout(condition: bool) -> Generator[None, None, None]:
     else:
         yield
 
-def main(args: dict[str, str], verbose: bool = True) -> list[dict]:
-    
-    end = datetime.now(UTC)
-    expiry = end - timedelta(days=ACTIVE_WINDOW)
+
+def main(
+    args: dict[str, str | None] | None = None, verbose: bool = True
+) -> Inventory | None:
+    """Read the newest active batch or collect a replacement if it expired."""
+    options = args or {}
+    directory = Path(options.get("archive_dir") or "archives")
+    snapshot_arg = options.get("snapshot")
 
     try:
-        with suppress_stdout(verbose):
+        with suppress_stdout(verbose), registry_lock(directory):
+            end = datetime.now(UTC)
+            expiry = end - timedelta(days=ACTIVE_WINDOW)
             password = read_password()
-            # Validate archive access before making a large network transfer.
-            archive_dir: Path = Path(args["archive_dir"])
-            archive_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            files = (f for f in archive_dir.iterdir() if f.is_file())
-            latest_file = max(files, key=lambda f: f.stat().st_mtime, default=None)
-            if latest_file is None or latest_file.stat().st_mtime < expiry.timestamp():
-                with TemporaryDirectory() as temporary:
-                    snapshot: Path | None = Path(args["snapshot"]) if args.get("snapshot") else None
-                    commit = None
-                    retrieved_at = None
-                    if snapshot is None:
-                        snapshot = Path(temporary) / "cvelist.zip"
-                        commit = download_snapshot(snapshot)
-                        retrieved_at = datetime.now(UTC)
-                    summary = collect(snapshot, archive_dir, password,
-                        end=end, commit=commit, retrieved_at=retrieved_at, enrich=paced_nvd_enrichment())
-                    return [summary]
-            else:
-                records = read_batch(latest_file, password)
-                if len(records) < 2:
-                    raise ValueError(f"Archive {latest_file} contains too few records")
-                return records
-    except (ArchiveError, BadZipFile, KeyError, OSError, ValueError) as exc:
+            batches = load_registry(directory)
+            known_count = len(batches)
+            discover_batches(directory, batches, password)
+            if (
+                len(batches) != known_count
+                or not (directory / REGISTRY_NAME).exists()
+            ):
+                save_registry(directory, batches)
+
+            latest = latest_batch(directory, batches)
+            if snapshot_arg is None and latest is not None:
+                batch_id, batch = latest
+                if parse_timestamp(batch["collected_at"]) >= expiry:
+                    archive = directory / batch["archive"]
+                    inventory = open_inventory(archive, password)
+                    if batch_metadata(archive, inventory[0]) != (batch_id, batch):
+                        raise ValueError(f"Registry metadata differs from {archive}")
+                    return inventory
+
+            with TemporaryDirectory() as temporary:
+                commit = None
+                retrieved_at = None
+                if snapshot_arg is None:
+                    snapshot = Path(temporary) / "cvelist.zip"
+                    commit = download_snapshot(snapshot)
+                    retrieved_at = datetime.now(UTC)
+                else:
+                    snapshot = Path(snapshot_arg)
+                collection = collect(
+                    snapshot,
+                    directory,
+                    password,
+                    end=end,
+                    commit=commit,
+                    retrieved_at=retrieved_at,
+                    enrich=paced_nvd_enrichment(),
+                )
+            archive = Path(collection["archive"])
+            inventory = open_inventory(archive, password)
+            batch_id, batch = batch_metadata(archive, inventory[0])
+            batches[batch_id] = batch
+            save_registry(directory, batches)
+            return inventory
+    except Exception as exc:
         print(f"Goetia: {exc}", file=sys.stderr)
-        return []
-    except Exception as e:
-        print(f"Goetia: {e}", file=sys.stderr)
-        return []
+        return None

@@ -35,12 +35,14 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+_open = build_opener(_NoRedirect()).open
+
+
 def fetch_nvd_batch(cve_ids: list[str]) -> dict[str, dict]:
     """Return the subset of requested CVE IDs present in a valid response."""
     if not 1 <= len(cve_ids) <= BATCH_SIZE or len(set(cve_ids)) != len(cve_ids):
         raise ValueError("NVD requires 1 to 100 distinct CVE IDs")
     
-    _open = build_opener(_NoRedirect()).open
     for cve_id in cve_ids:
         if not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", cve_id):
             raise ValueError(f"Invalid CVE ID: {cve_id!r}")

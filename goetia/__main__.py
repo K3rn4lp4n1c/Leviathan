@@ -1,16 +1,144 @@
-"""Run the Goetia advisory inventory from the repository root."""
+"""Run the Goetia advisory inventory from the repository root.
 
-import json
+If the registry disagrees with the archived batches, run
+``python -m goetia --reindex`` with the same archive directory.
+"""
+
 import argparse
-from goetia.paimon import main
+import json
+import sqlite3
+import sys
+from pathlib import Path
 
-if __name__ == "__main__":
+from goetia import main as load_inventory
+from goetia.amon import review_pending, screen_inventory
+from goetia.astaroth import ArchiveError
+from goetia.paimon import read_password
+from goetia.vepar import (
+    discover_batches,
+    load_registry,
+    registry_lock,
+    save_registry,
+)
+
+
+def _initialize_database(database: Path) -> None:
+    """Create the screening schema and migrate databases from older versions."""
+    schema = Path(__file__).resolve().parent.parent / "scripts" / "schema.sql"
+    with sqlite3.connect(database) as connection:
+        connection.executescript(schema.read_text(encoding="utf-8"))
+        source_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(source_records)")
+        }
+        if "record_json" not in source_columns:
+            connection.execute("ALTER TABLE source_records ADD COLUMN record_json TEXT")
+        screening_sql = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'screening_results'"
+        ).fetchone()[0]
+        screening_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(screening_results)")
+        }
+        if (
+            "'skipped'" in screening_sql
+            and "'error'" in screening_sql
+            and "revision" in screening_columns
+        ):
+            return
+        connection.execute("PRAGMA foreign_keys = OFF")
+        connection.execute("DROP TABLE IF EXISTS screening_results_new")
+        connection.execute(
+            "CREATE TABLE screening_results_new ("
+            "screening_id TEXT NOT NULL PRIMARY KEY, batch_id TEXT NOT NULL, "
+            "record_id TEXT NOT NULL, checked_at TEXT NOT NULL, "
+            "revision INTEGER NOT NULL DEFAULT 1, "
+            "exploitdb_json TEXT NOT NULL, metasploit_json TEXT NOT NULL, "
+            "decision TEXT NOT NULL CHECK (decision IN "
+            "('rejected', 'prepared', 'pending', 'skipped', 'error')), "
+            "UNIQUE (batch_id, record_id))"
+        )
+        revision_expression = "revision" if "revision" in screening_columns else "1"
+        connection.execute(
+            "INSERT INTO screening_results_new "
+            "(screening_id, batch_id, record_id, checked_at, revision, exploitdb_json, "
+            "metasploit_json, decision) "
+            "SELECT screening_id, batch_id, record_id, checked_at, "
+            f"{revision_expression}, exploitdb_json, metasploit_json, decision "
+            "FROM screening_results"
+        )
+        connection.execute("DROP TABLE screening_results")
+        connection.execute("ALTER TABLE screening_results_new RENAME TO screening_results")
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.commit()
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Print a batch preview and return the inventory's exit status."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", type=str, help="Read an existing CVE List v5 ZIP")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--snapshot", help="Collect from a local CVE List v5 ZIP")
+    action.add_argument(
+        "--list-batches", action="store_true", help="Show the archive registry"
+    )
+    action.add_argument(
+        "--reindex", action="store_true", help="Rebuild the registry from archives"
+    )
+    action.add_argument("--screen", action="store_true", help="Screen the active batch metadata")
+    action.add_argument("--review", action="store_true", help="Resolve pending screening reviews")
     parser.add_argument("--archive-dir", type=str, default="archives")
-    args = parser.parse_args()
-    header, *records, summary = main(vars(args), verbose=True)
+    parser.add_argument("--database", default="leviathan.sqlite3")
+    args = parser.parse_args(argv)
+    directory = Path(args.archive_dir)
+    database = Path(args.database)
+    if args.screen or args.review:
+        try:
+            database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            database.touch(mode=0o600, exist_ok=True)
+            _initialize_database(database)
+            if args.review:
+                result = review_pending(database)
+            else:
+                inventory = load_inventory(
+                    {"archive_dir": args.archive_dir, "snapshot": args.snapshot},
+                    verbose=True,
+                )
+                if inventory is None:
+                    return 1
+                result = screen_inventory(inventory, database)
+            print(json.dumps(result, sort_keys=True))
+            return 2 if result.get("pending", 0) or result.get("errors", 0) else 0
+        except Exception as exc:
+            print(f"Goetia: {exc}", file=sys.stderr)
+            return 1
+    if args.list_batches or args.reindex:
+        try:
+            if args.reindex:
+                with registry_lock(directory):
+                    batches = {}
+                    discover_batches(directory, batches, read_password())
+                    save_registry(directory, batches)
+            else:
+                batches = load_registry(directory)
+        except (ArchiveError, KeyError, OSError, TypeError, ValueError) as exc:
+            print(f"Goetia: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(batches, indent=2, sort_keys=True))
+        return 0
+
+    inventory = load_inventory(
+        {"archive_dir": args.archive_dir, "snapshot": args.snapshot},
+        verbose=True,
+    )
+    if inventory is None:
+        return 1
+
+    header, records, summary = inventory
     if len(records) > 1:
-        print("Records may be truncated if they are too large to print")
+        print("Showing the first CVE record.", file=sys.stderr)
         records = records[:1]
     print(json.dumps([header, records, summary], sort_keys=True, indent=2))
+    return 2 if summary["counts"].get("nvd_errors", 0) else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
