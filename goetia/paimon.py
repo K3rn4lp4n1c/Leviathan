@@ -65,7 +65,7 @@ def main(
     snapshot_arg = options.get("snapshot")
 
     try:
-        with suppress_stdout(verbose), registry_lock(directory):
+        with suppress_stdout(not verbose), registry_lock(directory):
             end = datetime.now(UTC)
             expiry = end - timedelta(days=ACTIVE_WINDOW)
             password = read_password()

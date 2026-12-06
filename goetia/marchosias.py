@@ -1,9 +1,15 @@
-"""Fetch public PoC metadata without downloading exploit or module source."""
+"""Fetch public PoC metadata without downloading exploit or module source.
+
+Transient feed read failures are retried twice (three total attempts). A
+malformed or oversized response fails closed immediately.
+"""
 
 import csv
 import io
 import json
 import re
+from http.client import IncompleteRead
+from time import sleep
 from collections.abc import Callable
 from urllib.request import Request, urlopen
 
@@ -27,6 +33,7 @@ METASPLOIT_RANK_NAMES = {
     500: "great",
     600: "excellent",
 }
+METADATA_RETRIES = 2
 
 
 class SourceMetadataError(RuntimeError):
@@ -58,14 +65,21 @@ class MetadataCatalog:
 
 def _get(url: str, maximum: int = 64 * 1024 * 1024) -> bytes:
     request = Request(url, headers={"Accept": "text/csv, application/json"})
-    try:
-        with urlopen(request, timeout=60) as response:
-            payload = response.read(maximum + 1)
-    except OSError as error:
-        raise SourceMetadataError(f"metadata source request failed: {url}") from error
-    if len(payload) > maximum:
-        raise SourceMetadataError(f"metadata source response is too large: {url}")
-    return payload
+    last_error: Exception | None = None
+    for attempt in range(METADATA_RETRIES + 1):
+        try:
+            with urlopen(request, timeout=60) as response:
+                payload = response.read(maximum + 1)
+            if len(payload) > maximum:
+                raise SourceMetadataError(f"metadata source response is too large: {url}")
+            return payload
+        except (OSError, IncompleteRead) as error:
+            last_error = error
+            if attempt < METADATA_RETRIES:
+                sleep(1.0 * (attempt + 1))
+    raise SourceMetadataError(
+        f"metadata source request failed after {METADATA_RETRIES} retries: {url}"
+    ) from last_error
 
 
 def _parse_exploitdb(raw: bytes) -> dict[str, dict]:

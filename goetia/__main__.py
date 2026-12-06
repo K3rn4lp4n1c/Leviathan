@@ -8,6 +8,7 @@ import argparse
 import json
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from goetia import main as load_inventory
@@ -25,13 +26,14 @@ from goetia.vepar import (
 def _initialize_database(database: Path) -> None:
     """Create the screening schema and migrate databases from older versions."""
     schema = Path(__file__).resolve().parent.parent / "scripts" / "schema.sql"
-    with sqlite3.connect(database) as connection:
-        connection.executescript(schema.read_text(encoding="utf-8"))
-        source_columns = {
-            row[1] for row in connection.execute("PRAGMA table_info(source_records)")
-        }
-        if "record_json" not in source_columns:
-            connection.execute("ALTER TABLE source_records ADD COLUMN record_json TEXT")
+    with closing(sqlite3.connect(database)) as connection:
+        with connection:
+            connection.executescript(schema.read_text(encoding="utf-8"))
+            source_columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(source_records)")
+            }
+            if "record_json" not in source_columns:
+                connection.execute("ALTER TABLE source_records ADD COLUMN record_json TEXT")
         screening_sql = connection.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' "
             "AND name = 'screening_results'"
@@ -75,8 +77,8 @@ def _initialize_database(database: Path) -> None:
 def main(argv: list[str] | None = None) -> int:
     """Print a batch preview and return the inventory's exit status."""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", help="Collect from a local CVE List v5 ZIP")
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--snapshot", help="Collect from a local CVE List v5 ZIP")
     action.add_argument(
         "--list-batches", action="store_true", help="Show the archive registry"
     )

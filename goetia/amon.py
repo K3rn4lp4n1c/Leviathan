@@ -8,6 +8,7 @@ has a source error; handoffs are published only after all blockers are gone.
 import json
 import sqlite3
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -96,7 +97,7 @@ def _handoff_payload(
 
 
 def _publish_handoffs(connection: sqlite3.Connection, batch_id: str) -> None:
-    """Publish prepared records for an unblocked batch, idempotently."""
+    """Publish prepared records without overwriting earlier lineage."""
     blocked = connection.execute(
         "SELECT 1 FROM screening_results WHERE batch_id = ? "
         "AND decision IN ('pending', 'error') LIMIT 1",
@@ -116,12 +117,9 @@ def _publish_handoffs(connection: sqlite3.Connection, batch_id: str) -> None:
         connection.execute(
             "INSERT INTO handoffs "
             "(handoff_id, record_id, revision, source_sha256, payload) "
-            "VALUES (?, ?, ?, ?, ?) "
-            "ON CONFLICT(handoff_id) DO UPDATE SET "
-            "revision = excluded.revision, source_sha256 = excluded.source_sha256, "
-            "payload = excluded.payload",
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(handoff_id) DO NOTHING",
             (
-                f"handoff:{batch_id}:{record_id}",
+                f"handoff:{batch_id}:{record_id}:{revision}:{sha256}",
                 record_id,
                 revision,
                 sha256,
@@ -183,67 +181,68 @@ def screen_inventory(
     counts = {"rejected": 0, "prepared": 0, "pending": 0, "errors": 0}
     batch_id = header["batch_id"]
     checked_at = datetime.now(UTC).isoformat()
-    with sqlite3.connect(database) as connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        for record in records:
-            if record.get("type") != "cve" or record.get("inventory_status") != "in_window":
-                continue
-            cve_id = record["record_id"]
-            existing = connection.execute(
-                "SELECT screening_id, decision FROM screening_results "
-                "WHERE batch_id = ? AND record_id = ?", (batch_id, cve_id)
-            ).fetchone()
-            if existing and existing[1] != "error":
-                continue
-            screening_id = existing[0] if existing else str(uuid4())
-            revision, _ = _store_source_record(connection, record)
-            errors: list[tuple[str, str]] = []
-            try:
-                edb = exploitdb(cve_id)
-            except SourceMetadataError as error:
-                errors.append(("exploitdb", str(error)))
-                edb = {"source": "exploitdb", "status": "error", "error": str(error)}
-            try:
-                msf = metasploit(cve_id)
-            except SourceMetadataError as error:
-                errors.append(("metasploit", str(error)))
-                msf = {"source": "metasploit", "status": "error", "error": str(error)}
-            decision = "error" if errors else (
-                "rejected" if edb["verified"] and msf["verified"] else
-                "prepared" if not edb["verified"] and not msf["verified"] else
-                "pending"
-            )
-            if existing:
-                connection.execute(
-                    "UPDATE screening_results SET revision = ?, checked_at = ?, exploitdb_json = ?, "
-                    "metasploit_json = ?, decision = ? WHERE screening_id = ?",
-                    (revision, checked_at, json.dumps(edb), json.dumps(msf), decision, screening_id),
+    with closing(sqlite3.connect(database)) as connection:
+        with connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            for record in records:
+                if record.get("type") != "cve" or record.get("inventory_status") != "in_window":
+                    continue
+                cve_id = record["record_id"]
+                existing = connection.execute(
+                    "SELECT screening_id, decision FROM screening_results "
+                    "WHERE batch_id = ? AND record_id = ?", (batch_id, cve_id)
+                ).fetchone()
+                if existing and existing[1] != "error":
+                    continue
+                screening_id = existing[0] if existing else str(uuid4())
+                revision, _ = _store_source_record(connection, record)
+                errors: list[tuple[str, str]] = []
+                try:
+                    edb = exploitdb(cve_id)
+                except SourceMetadataError as error:
+                    errors.append(("exploitdb", str(error)))
+                    edb = {"source": "exploitdb", "status": "error", "error": str(error)}
+                try:
+                    msf = metasploit(cve_id)
+                except SourceMetadataError as error:
+                    errors.append(("metasploit", str(error)))
+                    msf = {"source": "metasploit", "status": "error", "error": str(error)}
+                decision = "error" if errors else (
+                    "rejected" if edb["verified"] and msf["verified"] else
+                    "prepared" if not edb["verified"] and not msf["verified"] else
+                    "pending"
                 )
-            else:
-                connection.execute(
-                    "INSERT INTO screening_results "
-                    "(screening_id, batch_id, record_id, revision, checked_at, exploitdb_json, "
-                    "metasploit_json, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (screening_id, batch_id, cve_id, revision, checked_at, json.dumps(edb),
-                     json.dumps(msf), decision),
-                )
-            for source, message in errors:
-                connection.execute(
-                    "INSERT INTO screening_errors "
-                    "(error_id, screening_id, source, error, checked_at) VALUES (?, ?, ?, ?, ?)",
-                    (str(uuid4()), screening_id, source, message, checked_at),
-                )
-            counts["errors" if decision == "error" else decision] += 1
-        counts["pending"] = connection.execute(
-            "SELECT count(*) FROM screening_results "
-            "WHERE batch_id = ? AND decision = 'pending'", (batch_id,)
-        ).fetchone()[0]
-        counts["errors"] = connection.execute(
-            "SELECT count(*) FROM screening_results "
-            "WHERE batch_id = ? AND decision = 'error'", (batch_id,)
-        ).fetchone()[0]
-        _publish_handoffs(connection, batch_id)
-        connection.commit()
+                if existing:
+                    connection.execute(
+                        "UPDATE screening_results SET revision = ?, checked_at = ?, "
+                        "exploitdb_json = ?, metasploit_json = ?, decision = ? "
+                        "WHERE screening_id = ?",
+                        (revision, checked_at, json.dumps(edb), json.dumps(msf), decision, screening_id),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT INTO screening_results "
+                        "(screening_id, batch_id, record_id, revision, checked_at, exploitdb_json, "
+                        "metasploit_json, decision) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (screening_id, batch_id, cve_id, revision, checked_at, json.dumps(edb),
+                         json.dumps(msf), decision),
+                    )
+                for source, message in errors:
+                    connection.execute(
+                        "INSERT INTO screening_errors "
+                        "(error_id, screening_id, source, error, checked_at) VALUES (?, ?, ?, ?, ?)",
+                        (str(uuid4()), screening_id, source, message, checked_at),
+                    )
+                counts["errors" if decision == "error" else decision] += 1
+            counts["pending"] = connection.execute(
+                "SELECT count(*) FROM screening_results "
+                "WHERE batch_id = ? AND decision = 'pending'", (batch_id,)
+            ).fetchone()[0]
+            counts["errors"] = connection.execute(
+                "SELECT count(*) FROM screening_results "
+                "WHERE batch_id = ? AND decision = 'error'", (batch_id,)
+            ).fetchone()[0]
+            _publish_handoffs(connection, batch_id)
     return counts
 
 
@@ -255,47 +254,54 @@ def review_pending(
 ) -> dict[str, int]:
     """Resolve pending disagreements and publish only fully cleared batches."""
     counts = {"rejected": 0, "prepared": 0, "skipped": 0}
-    with sqlite3.connect(database) as connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-        pending = connection.execute(
-            "SELECT screening_id, record_id, exploitdb_json, metasploit_json "
-            "FROM screening_results WHERE decision = 'pending' ORDER BY record_id"
-        ).fetchall()
-        for screening_id, record_id, edb_json, msf_json in pending:
-            output_fn(f"Review {record_id}")
-            output_fn(f"Exploit-DB metadata: {edb_json}")
-            output_fn(f"Metasploit metadata: {msf_json}")
-            while True:
-                verdict = input_fn("Verdict [reject / prepare / skip]: ").strip().lower()
-                if verdict in {"reject", "prepare", "skip"}:
-                    break
-            reviewer = input_fn("Reviewer ID: ").strip()
-            rationale = input_fn("Rationale: ").strip()
-            now = datetime.now(UTC).isoformat()
-            connection.execute(
-                "INSERT INTO review_events VALUES (?, ?, ?, ?, ?, ?)",
-                (str(uuid4()), screening_id, reviewer, verdict, rationale, now),
-            )
-            decision = "rejected" if verdict == "reject" else "prepared" if verdict == "prepare" else "skipped"
-            connection.execute(
-                "UPDATE screening_results SET decision = ? WHERE screening_id = ?",
-                (decision, screening_id),
-            )
-            counts[decision] += 1
-        batches = connection.execute(
-            "SELECT DISTINCT batch_id FROM screening_results"
-        ).fetchall()
-        for (batch_id,) in batches:
-            _publish_handoffs(connection, batch_id)
-        errors = connection.execute(
-            "SELECT count(*) FROM screening_results WHERE decision = 'error'"
-        ).fetchone()[0]
-        pending_count = connection.execute(
-            "SELECT count(*) FROM screening_results WHERE decision = 'pending'"
-        ).fetchone()[0]
-        if errors:
-            counts["errors"] = errors
-        if pending_count:
-            counts["pending"] = pending_count
-        connection.commit()
+    with closing(sqlite3.connect(database)) as connection:
+        with connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            pending = connection.execute(
+                "SELECT screening_id, record_id, exploitdb_json, metasploit_json "
+                "FROM screening_results WHERE decision = 'pending' ORDER BY record_id"
+            ).fetchall()
+            for screening_id, record_id, edb_json, msf_json in pending:
+                output_fn(f"Review {record_id}")
+                output_fn(f"Exploit-DB metadata: {edb_json}")
+                output_fn(f"Metasploit metadata: {msf_json}")
+                while True:
+                    verdict = input_fn("Verdict [reject / prepare / skip]: ").strip().lower()
+                    if verdict in {"reject", "prepare", "skip"}:
+                        break
+                reviewer = input_fn("Reviewer ID: ").strip()
+                while not reviewer:
+                    output_fn("Reviewer ID cannot be blank.")
+                    reviewer = input_fn("Reviewer ID: ").strip()
+                rationale = input_fn("Rationale: ").strip()
+                while not rationale:
+                    output_fn("Rationale cannot be blank.")
+                    rationale = input_fn("Rationale: ").strip()
+                now = datetime.now(UTC).isoformat()
+                connection.execute(
+                    "INSERT INTO review_events VALUES (?, ?, ?, ?, ?, ?)",
+                    (str(uuid4()), screening_id, reviewer, verdict, rationale, now),
+                )
+                decision = "rejected" if verdict == "reject" else "prepared" if verdict == "prepare" else "skipped"
+                connection.execute(
+                    "UPDATE screening_results SET decision = ? WHERE screening_id = ?",
+                    (decision, screening_id),
+                )
+                counts[decision] += 1
+                connection.commit()
+            batches = connection.execute(
+                "SELECT DISTINCT batch_id FROM screening_results"
+            ).fetchall()
+            for (batch_id,) in batches:
+                _publish_handoffs(connection, batch_id)
+            errors = connection.execute(
+                "SELECT count(*) FROM screening_results WHERE decision = 'error'"
+            ).fetchone()[0]
+            pending_count = connection.execute(
+                "SELECT count(*) FROM screening_results WHERE decision = 'pending'"
+            ).fetchone()[0]
+            if errors:
+                counts["errors"] = errors
+            if pending_count:
+                counts["pending"] = pending_count
     return counts
