@@ -1,0 +1,24 @@
+{
+  "schema_version": "1",
+  "handoff_id": "handoff:fixture-batch:CVE-2099-0001:1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "record_id": "CVE-2099-0001",
+  "batch_id": "fixture-batch",
+  "revision": 1,
+  "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "cve": {
+    "id": "CVE-2099-0001",
+    "state": "PUBLISHED",
+    "date_published": "2099-01-01T00:00:00Z",
+    "date_updated": "2099-01-02T00:00:00Z"
+  },
+  "affected": [
+    {"vendor": "Example", "product": "example-httpd", "versions": [{"version": "1.0.0", "lessThan": "1.0.1", "status": "affected", "versionType": "semver"}]}
+  ],
+  "platforms": ["linux"],
+  "descriptions": [{"lang": "en", "value": "Fictional fixture: a test web server mishandles a request header."}],
+  "problem_types": [],
+  "references": [{"url": "https://example.test/advisory", "tags": ["vendor-advisory"]}],
+  "advisories": [{"url": "https://example.test/advisory", "tags": ["vendor-advisory"]}],
+  "fix_references": [{"url": "https://example.test/fix", "tags": ["patch"]}],
+  "nvd": {}
+}

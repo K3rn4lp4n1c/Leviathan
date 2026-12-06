@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from goetia.marchosias import MetadataCatalog, SourceMetadataError
 from goetia.vepar import Inventory
+from mephisto import HANDOFF_SCHEMA_VERSION
 
 
 def _handoff_payload(
@@ -114,17 +115,17 @@ def _publish_handoffs(connection: sqlite3.Connection, batch_id: str) -> None:
         (batch_id,),
     ).fetchall()
     for record_id, revision, sha256, record_json in rows:
+        handoff_id = f"handoff:{batch_id}:{record_id}:{revision}:{sha256}"
+        payload = {
+            "schema_version": HANDOFF_SCHEMA_VERSION,
+            "handoff_id": handoff_id,
+            **_handoff_payload(record_id, batch_id, revision, sha256, record_json),
+        }
         connection.execute(
             "INSERT INTO handoffs "
             "(handoff_id, record_id, revision, source_sha256, payload) "
             "VALUES (?, ?, ?, ?, ?) ON CONFLICT(handoff_id) DO NOTHING",
-            (
-                f"handoff:{batch_id}:{record_id}:{revision}:{sha256}",
-                record_id,
-                revision,
-                sha256,
-                json.dumps(_handoff_payload(record_id, batch_id, revision, sha256, record_json)),
-            ),
+            (handoff_id, record_id, revision, sha256, json.dumps(payload)),
         )
 
 

@@ -1,0 +1,46 @@
+{
+  "recipe_version": "1",
+  "cve_id": "CVE-2099-0001",
+  "environment": "container",
+  "engine": "docker",
+  "required_tools": ["docker"],
+  "sources": [
+    {"url": "https://example.test/docs/install", "note": "Vendor installation guide (fictional fixture)"}
+  ],
+  "dependencies": [],
+  "topology": {
+    "internet_access": false,
+    "description": "Each target runs alone on its own internal Docker network."
+  },
+  "targets": {
+    "vulnerable": {
+      "product": "example-httpd",
+      "version": "1.0.0",
+      "image": "example/httpd@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "config": {"listen": 8080},
+      "env": {"ADMIN_PASSWORD": "fixture-admin-secret"},
+      "services": [
+        {"name": "http", "port": 8080, "protocol": "http",
+         "health": {"type": "command", "command": ["wget", "-q", "-O-", "http://127.0.0.1:8080/"]}}
+      ]
+    },
+    "control": {
+      "product": "example-httpd",
+      "version": "1.0.1",
+      "image": "example/httpd@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "config": {"listen": 8080},
+      "env": {"ADMIN_PASSWORD": "fixture-admin-secret"},
+      "services": [
+        {"name": "http", "port": 8080, "protocol": "http",
+         "health": {"type": "command", "command": ["wget", "-q", "-O-", "http://127.0.0.1:8080/"]}}
+      ]
+    }
+  },
+  "control_rationale": "Same product and configuration with the vendor fix (1.0.1) applied.",
+  "attacker_brief": {
+    "summary": "An HTTP service is reachable on the target.",
+    "entrypoints": [{"service": "http", "port": 8080}]
+  },
+  "secrets": ["fixture-admin-secret"],
+  "known_deviations": ["Runs in a container rather than on the vendor's reference appliance."]
+}
