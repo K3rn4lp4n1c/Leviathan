@@ -133,13 +133,7 @@ def read_batch(path: Path, password: str) -> list[dict]:
 def publication_status(metadata: dict, start: datetime, end: datetime) -> Literal[
     "outside_window", "rejected_by_registry", "unresolved_status",
     "unresolved_date", "in_window"]:
-    """Return the status of a CVE List record relative to the inventory window.
-
-    CVE List v5 specifies that its datePublished/dateUpdated timestamps are
-    UTC even when the JSON omits an explicit offset.  The current collector
-    deliberately marks an offset-less timestamp as ``unresolved_date`` until
-    that normalization is made explicit and covered by tests.
-    """
+    """Return the status of a CVE List record relative to the inventory window."""
     state: str = metadata.get("state", "UNKNOWN")
     if state == "REJECTED":
         return "rejected_by_registry"
