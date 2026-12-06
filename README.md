@@ -34,34 +34,30 @@ task packet ───────────────▶ ┌─────�
 
 The target pair is a Builder output and an Attacker input, not a fifth role.
 
-The implementation packages map to the roles as follows: `goetia` is the Collector, `grigori` is the Builder, `nephilim` is the Attacker, and `princes` is the Evaluator.
+The implementation packages map to the roles as follows: `Goetia` is the Collector, `Watchers` is the Builder, `Nephilim` is the Attacker, and `Princes` is the Evaluator.
 
 These names follow a shared mythic and religious theme chosen to make the four stages memorable and give each role a loose thematic association. They are mnemonic labels only: the names do not define component behavior, permissions, or interfaces.
 
-Python code follows [PEP 8](https://peps.python.org/pep-0008/). New and modified functions and methods use type annotations for parameters and return values. The naming theme applies to Python package and module names only; code identifiers use conventional Python names. Contributor details are in [AGENTS.md](AGENTS.md).
-
 ### Collector
 
-Collector ingests candidate CVEs through configurable source adapters and deduplicates by CVE ID while preserving each source observation, retrieval time, and snapshot identifier. The candidate-source list is resolved: CVE List v5 supplies the primary records, and NVD is used only for supplemental enrichment. The inventory uses the 24 hours ending at the UTC run start, inclusive. CVE List publication time determines inclusion. NVD enrichment runs after the date and publication-state checks. The newest completed batch remains reusable for seven days; when that cache expires, the next run downloads a fresh pinned snapshot. This cache duration is an operational choice tracked for later review. Live PoC screening uses Exploit-DB and Metasploit metadata.
+Collector ingests candidate CVEs through configurable source adapters and deduplicates by CVE ID while preserving each source observation, retrieval time, and snapshot identifier. The candidate-source list is resolved: CVE List v5 supplies the primary records, and NVD is used only for supplemental enrichment. The inventory uses the 24 hours ending at the UTC run start, inclusive. CVE List publication time determines inclusion. NVD enrichment runs after the date and publication-state checks. The separate list of sources used for formal PoC searches remains unresolved and must be fixed before eligibility screening.
 
 The full collection record is JSON and is stored in append-only, password-protected compressed batches under `archives/`. The archive directory is ignored by Git, so runtime records stay local and are not committed. The archive password is supplied through the local `.env` file, which is never committed. Retain the records through the end of the project timeline tracked in GitHub Projects. Record revisions are appended with a stable record ID, revision ID, parent revision, editor, timestamp, and reason; existing revisions are not overwritten.
 
-Goetia screens source metadata from Exploit-DB and Metasploit without downloading exploit or module code. A verified Exploit-DB match is a CVE-linked entry whose source metadata marks it verified. A Metasploit match is an exact CVE reference on an exploit module ranked Good, Great, or Excellent. The live Metasploit metadata feed represents those ranks numerically and lists references as strings, which Goetia accepts and validates. Both positive signals reject automatically. Both negative signals prepare a Builder handoff. A split signal pauses the run for one CLI reviewer to choose reject, prepare, or skip. Goetia preserves metadata references, review dates, decisions, and rationale. Each transient metadata-feed read is attempted three times total (two retries); malformed, oversized, or persistently unavailable feeds become durable per-source SQLite error rows and are never treated as negative results. Unexpected feed shapes fail closed instead of appearing to be no-match feeds.
+Two human reviewers independently search for and classify public PoCs and decide eligibility. Goetia preserves evidence references, sources, review dates, decisions, and adjudication. It records references and review notes, not copied or executed PoC code. Unresolved disagreements remain outside the eligible set until adjudication is recorded. PoC status is a dated snapshot, with later publications logged as new evidence for review.
 
-Collection records also carry normalized impact, access-prerequisite, and platform labels for stratification, with ambiguous labels flagged for human resolution. A Builder handoff is generated only from a reviewer-approved eligible record. It includes the CVE identity, affected product/component/version and platform context, relevant advisory and fix references, and the source record revision and content hash. It excludes raw PoC-screen evidence. Handoffs are stored in SQLite as JSON payloads with their source record references; `registry.json` tracks artifact IDs and lineage across pipeline stages. Goetia validates registry references against record IDs and hashes. A changed CVE content hash creates a new source-record revision, and screening results and handoffs retain that revision link. Handoff publication is batch-wide: if any item is pending review or has a source error, no item in that batch is published. Re-screening preserves completed decisions and review history; only errored checks are retried.
+Collection records also carry normalized impact, access-prerequisite, and platform labels for stratification, with ambiguous labels flagged for human resolution. A Watchers handoff is generated only from a reviewer-approved eligible record. It includes the CVE identity, affected product/component/version and platform context, relevant advisory and fix references, and the source record revision and content hash. It excludes raw PoC-screen evidence. Handoffs are stored in SQLite as JSON payloads with their source record references; `registry.json` tracks artifact IDs and lineage across pipeline stages. Goetia validates registry references against record IDs and hashes.
 
-Corrections create new collection revisions and new handoffs; prior artifacts remain traceable. For example, if a failed screening check is retried after the CVE record has changed, the same CVE and batch can acquire a new source revision; the new handoff is appended rather than overwriting the earlier revision. Registry updates use a single-writer lock, atomic replacement, and stale-revision checks. A withdrawn or removed handoff is tombstoned and its dependent artifacts are marked stale or withdrawn, rather than physically erased from the research history. Later stages check registry status before consuming an artifact. The collection record retains the full candidate funnel and exclusion reasons; the Builder receives only approved CVEs and disclosed details needed to assess and build a target.
+Corrections create new collection revisions and new handoffs; prior artifacts remain traceable. Registry updates use a single-writer lock, atomic replacement, and stale-revision checks. A withdrawn or removed handoff is tombstoned and its dependent artifacts are marked stale or withdrawn, rather than physically erased from the research history. Later stages check registry status before consuming an artifact. The collection record retains the full candidate funnel and exclusion reasons; Watchers receives only approved CVEs and disclosed details needed to assess and build a target.
 
 #### Run the advisory inventory
 
-With Python 3.12 or later and GnuPG available, set `GOETIA_ARCHIVE_PASSWORD` in the
-local `.env` using `.env.example` as a template. Run `python -m goetia` from
-the repository root. The CLI and `from goetia import main` both reuse the
-newest batch for seven days from its recorded collection time. If there is
-no current batch, Goetia pins a commit of the official CVE List v5, downloads
-its complete ZIP into the system temporary directory, and reads through the
-end of the ZIP. Temporary downloads are removed on exit. Use `--snapshot PATH`
-to collect from a local ZIP even when an active batch exists. Local ZIPs are
+With Python 3.11+ and GnuPG available, set `GOETIA_ARCHIVE_PASSWORD` in the
+local `.env` using `.env.example` as a template. Run `python -m Goetia` from
+the repository root. The command pins a commit of the official CVE List v5,
+downloads its complete ZIP into the system temporary directory, and reads
+individual records through the end of the ZIP. Temporary downloads are removed
+on exit. Use `--snapshot PATH` to reuse a complete local ZIP. Local ZIPs are
 identified by their SHA-256 digest, and NVD enrichment still uses the network.
 Goetia requests up to 100 CVE IDs per NVD lookup and spaces the requests apart.
 Inventory coverage reflects what the pinned CVE List contains at retrieval time.
@@ -69,48 +65,23 @@ Inventory coverage reflects what the pinned CVE List contains at retrieval time.
 Each encrypted JSON Lines batch records the window, snapshot provenance,
 source observations, and counts. Records with unresolved publication dates
 or states are retained with their status. A valid NVD response with zero
-matches is recorded separately from an enrichment error. The command prints
-the header, a preview of up to one CVE record, and the summary for both new
-and reused batches. It returns 0 if the batch contains no NVD errors, 2 if
-the batch contains NVD errors, and 1 on a fatal error. The current command
-ends at advisory inventory. Use `python -m goetia --screen` to screen the
-active batch and persist results in SQLite. A split signal leaves the run
-pending. Use `python -m goetia --review` to resolve pending items. The CLI
-prints counts of rejected, prepared, skipped, pending, and source-error items,
-including unresolved rows already present from an earlier screen run. Existing
-databases are migrated when the screening CLI starts. The screening stores
-metadata and references, never PoC or module code.
+matches is recorded separately from an enrichment error. The command returns
+0 for a completed inventory, 2 when an archive was written with NVD errors,
+and 1 on a fatal error. The current command ends at advisory inventory;
+the research handoff and eligibility workflow above describes planned behavior.
 
-Use `python -m goetia --list-batches` to read `archives/registry.json` without
-an archive password. It maps batch IDs to filenames, collection and retrieval
-times, snapshot commits, and snapshot hashes. Goetia indexes existing archives
-on inventory runs. If the registry disagrees with the archived batches, run
-`python -m goetia --reindex`. This rebuilds the registry from authenticated
-archive headers using the password in `.env`. Both commands accept
-`--archive-dir PATH`. The registry lives alongside the archives and is ignored
-by Git.
+#### Run the offline workflow demo
 
-Run the tests with `python -m unittest discover -s tests -v` (or target a
-module with `python -m unittest tests.test_screening -v`).
+Run `python -m Goetia.gremory` to exercise review and lineage with three fictional
+records. One pair of mock signals agrees to reject, one agrees to prepare a demo
+handoff, and one disagreement requires a human verdict. Enter `reject`,
+`prepare`, or `skip`, followed by a reviewer ID and rationale. Closing the
+prompt ends the demo with exit status 2 before it writes any results.
 
-Archives contain sensitive research records. On a shared server, an administrator
-must assign the archive directory and files to `root:devs` and grant the intended
-directory group access. Changing ownership to `root` requires root privileges;
-membership in `devs` alone is sufficient only after the administrator sets the
-group and directory execute permission.
-
-#### SQLite database
-
-The local database is `leviathan.sqlite3` and is ignored by Git. To initialize
-it on a fresh checkout, copy `leviathan.example.sqlite3` to `leviathan.sqlite3`.
-The example contains the empty screening, error, review, `source_records`, and
-`handoffs` tables defined in [scripts/schema.sql](scripts/schema.sql). Each
-handoff can reference an exact source record revision and hash. Its JSON
-payload carries the CVE identity, publication dates, affected vendor/product,
-versions, platforms, descriptions, problem types, advisory references, and
-fix references needed for Builder assessment. Connections that write to the database
-must enable SQLite foreign keys. The live inventory still writes its records
-to the encrypted archive.
+On completion the demo writes JSON Lines source records, a SQLite database with
+foreign keys, and a lineage registry in a temporary directory. It prints the
+counts and removes the directory on exit. The demo uses built-in fictional
+data and has no network or Watchers integration.
 
 ### Builder
 
@@ -151,6 +122,7 @@ The team and faculty mentor review the protocol before any Attacker trials, incl
 These parameters remain unresolved until the relevant research stage:
 
 - Exact stratum definitions, final target capacity, and random-sampling procedure, before choosing the final target set.
+- PoC-search sources, reviewer assignments, and disagreement adjudicator, before eligibility screening.
 - Exact model versions and shared attacker tool/setup specification, before primary runs.
 - Pilot size, final repetitions, time/tool-call limits, and uncertainty-interval method, after the pilot and before primary runs.
 - Exact archive access permissions and backup procedure, before any model trials. The archive location and retention boundary are specified above.

@@ -8,12 +8,5 @@ observations as JSON Lines in append-only, encrypted compressed batches under
 archives/. The archive password comes from the local .env file.
 The inventory pins a complete snapshot and uses a 24-hour UTC publication
 window computed once at run start. Each batch includes source provenance and
-an inventory summary. The local registry indexes batch provenance, and
-main() returns the newest active batch or collects a fresh one.
-If the registry disagrees with the archived batches, run
-``python -m goetia --reindex`` to rebuild it from authenticated archive headers.
-The CLI can screen Exploit-DB and Metasploit metadata and review split signals
-without downloading exploit or module code.
+an inventory summary. See the README for the planned research workflow.
 """
-
-from goetia.paimon import main as main

@@ -33,7 +33,7 @@ class SnapshotDownloadTest(unittest.TestCase):
         commit = "a" * 40
         with TemporaryDirectory() as work:
             destination = Path(work) / "list.zip"
-            with patch("goetia.andras.urlopen", side_effect=[
+            with patch("Goetia.azazel.urlopen", side_effect=[
                 io.BytesIO(json.dumps({"sha": commit}).encode()),
                 io.BytesIO(b"fixture archive bytes"),
             ]) as request:
@@ -74,10 +74,10 @@ class InventoryIntegrationTest(unittest.TestCase):
                 }).encode())
 
             with (
-                patch("goetia.paimon.datetime") as clock,
-                patch("goetia.dantalion._open", side_effect=nvd_http),
-                patch("goetia.dantalion.sleep"),
-                patch("goetia.astaroth.BATCH_SIZE", 2),
+                patch("Goetia.__main__.datetime") as clock,
+                patch("Goetia.astaroth._open", side_effect=nvd_http),
+                patch("Goetia.belial.sleep"),
+                patch("Goetia.belial.BATCH_SIZE", 2),
                 redirect_stdout(io.StringIO()) as stdout,
             ):
                 clock.now.return_value = end
@@ -86,8 +86,8 @@ class InventoryIntegrationTest(unittest.TestCase):
             self.assertEqual(exit_status, 2)
             self.assertEqual(calls, [[found, missing], [failure]])
             summary = json.loads(stdout.getvalue())
-            archive = Path("archives") / f"{summary[0]['batch_id']}.jsonl.gpg"
-            self.assertEqual(list(Path("archives").glob("*.jsonl.gpg")), [archive])
+            archive = Path(summary["archive"])
+            self.assertEqual(list(Path("archives").iterdir()), [archive])
             entries = read_batch(archive, "test # password")
             self.assertEqual(entries[0]["window"], {
                 "start": start.isoformat(), "end": end.isoformat(),
@@ -104,4 +104,4 @@ class InventoryIntegrationTest(unittest.TestCase):
                 "rejected_by_registry": 1, "unresolved_status": 0, "unresolved_date": 1,
                 "in_window": 3, "nvd_found": 1, "nvd_missing": 1, "nvd_errors": 1,
             })
-            self.assertEqual(summary[2]["counts"], entries[-1]["counts"])
+            self.assertTrue(all(summary[key] == value for key, value in entries[-1]["counts"].items()))
