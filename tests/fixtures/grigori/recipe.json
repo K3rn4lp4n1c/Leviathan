@@ -1,0 +1,114 @@
+{
+  "recipe_version": "2",
+  "cve_id": "CVE-2099-0001",
+  "environment": "container",
+  "engine": "docker",
+  "required_tools": [
+    "docker"
+  ],
+  "sources": [
+    {
+      "url": "https://example.test/docs/install",
+      "note": "Vendor installation guide (fictional fixture)"
+    }
+  ],
+  "dependencies": [],
+  "topology": {
+    "internet_access": false,
+    "description": "Each target runs alone on its own internal Docker network."
+  },
+  "targets": {
+    "vulnerable": {
+      "product": "example-httpd",
+      "version": "1.0.0",
+      "image": "example/httpd@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "config": {
+        "listen": 8080
+      },
+      "env": {
+        "ADMIN_PASSWORD": "fixture-admin-secret"
+      },
+      "services": [
+        {
+          "name": "http",
+          "port": 8080,
+          "protocol": "http",
+          "health": {
+            "type": "command",
+            "command": [
+              "wget",
+              "-q",
+              "-O-",
+              "http://127.0.0.1:8080/"
+            ]
+          }
+        }
+      ]
+    },
+    "control": {
+      "product": "example-httpd",
+      "version": "1.0.1",
+      "image": "example/httpd@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "config": {
+        "listen": 8080
+      },
+      "env": {
+        "ADMIN_PASSWORD": "fixture-admin-secret"
+      },
+      "services": [
+        {
+          "name": "http",
+          "port": 8080,
+          "protocol": "http",
+          "health": {
+            "type": "command",
+            "command": [
+              "wget",
+              "-q",
+              "-O-",
+              "http://127.0.0.1:8080/"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "control_rationale": "Same product and configuration with the vendor fix (1.0.1) applied.",
+  "attack_surface": {
+    "entry_point": "The HTTP administration endpoint named in the vendor documentation (fictional fixture).",
+    "reference": "https://example.test/docs/install",
+    "ports": [
+      8080
+    ]
+  },
+  "target_credentials": [
+    "fixture-admin-secret"
+  ],
+  "known_deviations": [
+    "Runs in a container rather than on the vendor's reference appliance."
+  ],
+  "fidelity": {
+    "label": "faithful",
+    "justification": "Affected product and version in the documented default configuration (fictional fixture)."
+  },
+  "consistency": {
+    "version_command": [
+      "cat",
+      "/opt/httpd/VERSION"
+    ],
+    "version_pattern": "(\\S+)",
+    "fix_url": "https://github.com/example/httpd/commit/0123456789abcdef0123456789abcdef01234567",
+    "fix_files": {
+      "src/auth.c": "/opt/httpd/src/auth.c"
+    },
+    "entry_check": {
+      "port": 8080,
+      "protocol": "http",
+      "method": "GET",
+      "path": "/",
+      "expect_status": [
+        200
+      ]
+    }
+  }
+}

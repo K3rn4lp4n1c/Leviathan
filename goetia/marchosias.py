@@ -1,5 +1,10 @@
 """Fetch public PoC metadata without downloading exploit or module source.
 
+Every Exploit-DB entry and every Metasploit exploit or auxiliary module that
+names a CVE is kept. ``verified`` is true only for a verified Exploit-DB
+entry or an exploit module ranked good or better (a strong signal); other
+matches are weak signals for human review.
+
 Transient feed read failures are retried twice (three total attempts). A
 malformed or oversized response fails closed immediately.
 """
@@ -96,13 +101,15 @@ def _parse_exploitdb(raw: bytes) -> dict[str, dict]:
             codes = row.get("codes", "") or ""
             description = row.get("description", "") or ""
             ids = {item.upper() for item in EXPLOITDB_CVE.findall(f"{codes};{description}")}
-            if str(row.get("verified", "")).strip() != "1":
-                continue
+            verified = str(row.get("verified", "")).strip() == "1"
             match = {"id": row.get("id"), "date_published": row.get("date_published"),
                      "verified": row.get("verified"), "source_url": row.get("source_url"),
                      "application_url": row.get("application_url")}
             for cve_id in ids:
-                results.setdefault(cve_id, {"source": "exploitdb", "verified": True, "matches": []})["matches"].append(match)
+                entry = results.setdefault(
+                    cve_id, {"source": "exploitdb", "verified": False, "matches": []})
+                entry["matches"].append(match)
+                entry["verified"] = entry["verified"] or verified
         return results
     except (UnicodeError, csv.Error, TypeError) as error:
         raise SourceMetadataError("Exploit-DB metadata is malformed") from error
@@ -138,14 +145,23 @@ def _parse_metasploit(raw: bytes) -> dict[str, dict]:
         else:
             rank = str(raw_rank).lower()
             verified_rank = rank in GOOD_RANK
-        if module.get("type") == "exploit" and verified_rank:
-            for reference in references:
-                if isinstance(reference, str):
-                    key = reference.upper()
-                elif str(reference[0]).upper() == "CVE":
-                    key = str(reference[1]).upper()
-                else:
-                    continue
-                if EXPLOITDB_CVE.fullmatch(key):
-                    results.setdefault(key, {"source": "metasploit", "verified": True, "matches": []})["matches"].append({"module": module_path, "rank": rank, "type": "exploit"})
+        module_type = module.get("type")
+        if module_type not in {"exploit", "auxiliary"}:
+            continue
+        for reference in references:
+            if isinstance(reference, str):
+                key = reference.upper()
+            elif str(reference[0]).upper() == "CVE":
+                key = str(reference[1]).upper()
+                if not key.startswith("CVE-"):
+                    key = f"CVE-{key}"
+            else:
+                continue
+            if EXPLOITDB_CVE.fullmatch(key):
+                entry = results.setdefault(
+                    key, {"source": "metasploit", "verified": False, "matches": []})
+                entry["matches"].append({"module": module_path, "rank": rank,
+                                         "type": module_type})
+                entry["verified"] = entry["verified"] or (
+                    module_type == "exploit" and verified_rank)
     return results
