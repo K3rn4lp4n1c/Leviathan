@@ -186,3 +186,52 @@ def check_currency(handoff: Handoff, connection: sqlite3.Connection) -> None:
             "stale",
             f"source record {handoff.cve_id} was superseded by revision {latest}",
         )
+
+
+def active_hold(connection: sqlite3.Connection, handoff_id: str) -> str | None:
+    """Return the reason a handoff is held, or ``None`` if it may be built.
+
+    A held handoff is still current, but its screening needs a person or a
+    complete re-screen before the CVE may be built.
+    """
+    row = connection.execute(
+        "SELECT reason FROM handoff_holds WHERE handoff_id = ? AND released_at IS NULL "
+        "ORDER BY held_at DESC LIMIT 1", (handoff_id,)).fetchone()
+    return row[0] if row else None
+
+
+def screening_summary(
+    connection: sqlite3.Connection, batch_id: str, record_id: str
+) -> dict[str, Any] | None:
+    """Return the latest screening decision and its source checks for a record.
+
+    Each check gives its source, query, time, index version or hash, status,
+    signal, and number of findings. Finding details stay with the Collector.
+    """
+    screening = connection.execute(
+        "SELECT screening_id, decision, checked_at FROM screening_results "
+        "WHERE batch_id = ? AND record_id = ?", (batch_id, record_id)).fetchone()
+    if screening is None:
+        return None
+    decision = connection.execute(
+        "SELECT run_id, rules_version, decision, decided_by, decided_at FROM screening_decisions "
+        "WHERE screening_id = ? ORDER BY decided_at DESC, rowid DESC LIMIT 1",
+        (screening[0],)).fetchone()
+    summary: dict[str, Any] = {"screening_id": screening[0], "decision": screening[1],
+                               "rules_version": decision[1] if decision else "1",
+                               "decided_by": decision[3] if decision else None,
+                               "decided_at": decision[4] if decision else screening[2],
+                               "checks": []}
+    run = connection.execute(
+        "SELECT run_id FROM screening_checks WHERE screening_id = ? "
+        "ORDER BY checked_at DESC, rowid DESC LIMIT 1", (screening[0],)).fetchone()
+    if run:
+        for row in connection.execute(
+                "SELECT source, query, checked_at, index_version, index_sha256, status, signal, "
+                "findings_json FROM screening_checks WHERE screening_id = ? AND run_id = ? "
+                "ORDER BY rowid", (screening[0], run[0])):
+            summary["checks"].append({
+                "source": row[0], "query": row[1], "checked_at": row[2],
+                "index_version": row[3], "index_sha256": row[4], "status": row[5],
+                "signal": row[6], "findings": len(json.loads(row[7]))})
+    return summary

@@ -13,9 +13,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from grigori import kokabiel, penemue, sariel, semjaza
+from grigori import araqiel, kokabiel, penemue, ramiel, sariel, semjaza, shamsiel
 from grigori.araqiel import RecipeError
-from grigori.azazel import DockerEngine, Engine, SimulatedEngine
+from grigori.azazel import DockerEngine, Engine, EngineError, SimulatedEngine
 
 LIFECYCLE = ("start", "stop", "inspect", "snapshot", "reset")
 OUTPUT_KINDS = ("review_package", "evaluator_handoff", "attacker_handoff", "exception_report")
@@ -43,6 +43,7 @@ def _parser() -> argparse.ArgumentParser:
     source = intake.add_mutually_exclusive_group(required=True)
     source.add_argument("--file", type=Path, help="handoff JSON file")
     source.add_argument("--from-db", action="store_true", help="published Goetia handoffs")
+    intake.add_argument("--cve", help="with --from-db, take only this CVE's handoff")
     intake.add_argument("--check-currency", action="store_true",
                         help="also require a current source record for --file")
 
@@ -66,7 +67,16 @@ def _parser() -> argparse.ArgumentParser:
     _decision_arguments(commands.add_parser(
         "authorize-vulnerable-only", help="allow a build with no control (exploratory)"))
     _decision_arguments(commands.add_parser("exclude", help="exclude a candidate"))
+    _decision_arguments(commands.add_parser(
+        "justify-primary", help="record an independent justification to include a proxy "
+                                "target in the primary comparison"))
 
+    commands.add_parser(
+        "consistency", help="collect CVE-consistency evidence for built targets"
+    ).add_argument("build", help="build ID or unique prefix")
+    _decision_arguments(commands.add_parser(
+        "validate", help="record an independent validation of approved, CVE-consistent "
+                         "targets and write the Evaluator and Attacker handoffs"))
     review = commands.add_parser("review", help="approve, request changes, or reject")
     _decision_arguments(review)
     review.add_argument("--verdict", required=True,
@@ -86,6 +96,23 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("build")
         command.add_argument("--role", choices=("vulnerable", "control"), default="vulnerable")
 
+    agent = commands.add_parser(
+        "agent", help="run the builder agent (MCP tools) on one build")
+    agent.add_argument("build")
+    agent.add_argument("--model", help="model ID (default: GRIGORI_MODEL from .env)")
+    agent.add_argument("--max-steps", type=int, default=80)
+    agent.add_argument("--max-cost", type=float, default=10.0,
+                       help="stop after this many US dollars of model use")
+    agent.add_argument("--allow-old", action="store_true",
+                       help="override the disclosure window for this build (needs --reason)")
+    agent.add_argument("--reason", help="written justification for --allow-old")
+    agent.add_argument("--check-only", action="store_true",
+                       help="record the eligibility check (and any override), then stop")
+
+    commands.add_parser(
+        "apply-window",
+        help="exclude open builds whose CVE was disclosed outside the window")
+
     export = commands.add_parser("export", help="print the newest output of one kind")
     export.add_argument("build")
     export.add_argument("--kind", required=True, choices=OUTPUT_KINDS)
@@ -98,7 +125,7 @@ def _engine_for(connection: Any, build_id: str, role: str) -> Engine:
     if manifest.get("simulated"):
         return SimulatedEngine()
     recipe = json.loads(sariel.latest_plan(connection, build_id)["recipe_json"])
-    return DockerEngine(secrets=frozenset(recipe.get("secrets", [])))
+    return DockerEngine(credentials=frozenset(araqiel.credentials_of(recipe)))
 
 
 def _status(connection: Any, build_id: str | None) -> dict[str, Any]:
@@ -136,7 +163,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if arguments.file:
                 _print(semjaza.intake_file(connection, arguments.file, arguments.check_currency))
             else:
-                _print(semjaza.intake_database(connection))
+                _print(semjaza.intake_database(connection, arguments.cve))
         elif command == "plan":
             _print(semjaza.plan_build(connection, arguments.build, arguments.recipe, actor,
                                        simulate=arguments.simulate))
@@ -154,9 +181,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif command == "authorize-vulnerable-only":
             _print(semjaza.authorize_vulnerable_only(connection, arguments.build,
                                                      arguments.reviewer, arguments.rationale))
+        elif command == "justify-primary":
+            _print(semjaza.justify_primary_inclusion(connection, arguments.build,
+                                                     arguments.reviewer, arguments.rationale))
         elif command == "exclude":
             _print(semjaza.exclude(connection, arguments.build, arguments.reviewer,
                                    arguments.rationale))
+        elif command == "consistency":
+            build = sariel.get_build(connection, arguments.build)
+            result = semjaza.collect_consistency(
+                connection, build["build_id"], _engine_for(connection, build["build_id"],
+                                                           "vulnerable"), actor)
+            _print({key: result[key] for key in ("evidence_id", "consistent", "checks")}
+                   | {"detail": result["evidence"]["checks"]})
+        elif command == "validate":
+            _print(semjaza.validate(connection, arguments.build, arguments.reviewer,
+                                    arguments.rationale))
         elif command == "review":
             _print(semjaza.review(connection, arguments.build, arguments.verdict,
                                   arguments.reviewer, arguments.rationale))
@@ -166,7 +206,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 engine: Engine = SimulatedEngine()
             else:
                 recipe = json.loads(sariel.latest_plan(connection, build["build_id"])["recipe_json"])
-                engine = DockerEngine(secrets=frozenset(recipe.get("secrets", [])))
+                engine = DockerEngine(credentials=frozenset(araqiel.credentials_of(recipe)))
             result = semjaza.run_build(connection, build["build_id"], engine, actor)
             _print(result)
             return 0 if result["state"] == "ready_for_review" else 2
@@ -177,6 +217,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             engine = _engine_for(connection, build["build_id"], arguments.role)
             _print(semjaza.lifecycle(connection, build["build_id"], arguments.role, command,
                                      engine, actor))
+        elif command == "apply-window":
+            _print(ramiel.apply_window(connection, ramiel.settings()))
+        elif command == "agent":
+            build = sariel.get_build(connection, arguments.build)
+            eligibility = ramiel.gate(connection, build["build_id"], ramiel.settings(), actor,
+                                      arguments.allow_old, arguments.reason)
+            if arguments.check_only:
+                _print({"build_id": build["build_id"], "cve_id": build["cve_id"],
+                        "eligibility": eligibility})
+                return 0
+            env_file = shamsiel.read_env()
+            model = shamsiel.check_model(
+                arguments.model or shamsiel.setting("GRIGORI_MODEL", env_file) or "")
+            key = shamsiel.setting("GRIGORI_API_KEY", env_file) or shamsiel.setting(
+                "OPENROUTER_API_KEY", env_file)
+            if not key:
+                raise ValueError("set OPENROUTER_API_KEY (or GRIGORI_API_KEY) in .env")
+            base = shamsiel.setting("GRIGORI_API_BASE", env_file, shamsiel.DEFAULT_API_BASE)
+            connection.close()
+            result = shamsiel.run_session(
+                arguments.database, build["build_id"], actor, model,
+                shamsiel.openai_compatible_chat(base, key, model),
+                provider="openrouter" if "openrouter.ai" in base else base,
+                max_steps=arguments.max_steps, max_cost=arguments.max_cost)
+            _print(result)
+            return 0 if result["state"] == "ready_for_review" else 2
         elif command == "export":
             build = sariel.get_build(connection, arguments.build)
             document = sariel.latest_output(connection, build["build_id"], arguments.kind)
@@ -188,7 +254,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 _print(document)
         return 0
-    except (sariel.StateError, RecipeError, ValueError) as error:
+    except (sariel.StateError, RecipeError, ValueError, EngineError, OSError,
+            shamsiel.AgentError, ramiel.EligibilityError) as error:
         print(f"grigori: {error}", file=sys.stderr)
         return 1
     finally:

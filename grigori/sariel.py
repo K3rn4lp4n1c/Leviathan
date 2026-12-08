@@ -5,7 +5,7 @@ appended to ``build_events`` with its actor and reason. Only
 ``builds.state`` is updated in place; plans, target manifests, decisions,
 and outputs are append-only, so resuming work never overwrites evidence.
 
-Pending review (``ready_for_review``) and waiting states
+Validated targets (``validated``) follow approval. Pending review (``ready_for_review``) and waiting states
 (``awaiting_tools``, ``awaiting_decision``) are distinct from a failed
 build (``build_failed``) and from an infeasible or rejected candidate
 (``excluded``). Builds are independent rows, so one waiting build never
@@ -35,7 +35,8 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "build_failed": frozenset({"assessing", "excluded"}),
     "ready_for_review": frozenset({"approved", "changes_requested", "excluded"}),
     "changes_requested": frozenset({"assessing", "excluded"}),
-    "approved": frozenset({"excluded"}),
+    "approved": frozenset({"validated", "excluded"}),
+    "validated": frozenset({"excluded"}),
     "excluded": frozenset(),
 }
 WAITING_ON_HUMAN = frozenset({"awaiting_tools", "awaiting_decision", "ready_for_review"})
@@ -51,11 +52,58 @@ def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+APPEND_ONLY = ("build_plans", "build_targets", "build_outputs", "build_decisions",
+               "screening_decisions", "consistency_evidence")
+REBUILT = {"builds": ("'validated'",), "build_decisions": ("'validate'", "evidence_json")}
+
+
+def _rebuild(connection: sqlite3.Connection, schema: str, table: str,
+             required: tuple[str, ...]) -> None:
+    """Rebuild one table from an older schema in place, keeping every row.
+
+    Follows SQLite's documented procedure for changing a CHECK constraint:
+    with foreign keys off, create the new table, copy the shared columns,
+    drop the old table, and rename the new one, all in one transaction.
+    Rows were checked against foreign keys when they were first inserted.
+    """
+    current = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
+    ).fetchone()[0]
+    if all(token in current for token in required):
+        return
+    definition = re.search(rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);", schema, re.DOTALL)
+    if definition is None:
+        raise RuntimeError(f"schema.sql has no {table} definition")
+    old = [row[1] for row in connection.execute(f"PRAGMA table_info({table})")]
+    new_definition = definition.group(0).replace(
+        f"CREATE TABLE IF NOT EXISTS {table} (", f"CREATE TABLE {table}_new (", 1)
+    shared = ", ".join(column for column in old
+                       if re.search(rf"^\s+{re.escape(column)}\s", new_definition, re.MULTILINE))
+    connection.executescript(
+        "PRAGMA foreign_keys = OFF;"
+        "BEGIN;"
+        f"DROP TRIGGER IF EXISTS {table}_no_update;"
+        f"DROP TRIGGER IF EXISTS {table}_no_delete;"
+        + new_definition +
+        f"INSERT INTO {table}_new ({shared}) SELECT {shared} FROM {table};"
+        f"DROP TABLE {table};"
+        f"ALTER TABLE {table}_new RENAME TO {table};"
+        "COMMIT;")
+    connection.executescript(schema)
+
+
 def connect(database: Path) -> sqlite3.Connection:
-    """Open the shared database with foreign keys on and the schema applied."""
+    """Open the shared database with foreign keys on and the schema applied.
+
+    Plans, target manifests, outputs, and decisions are protected by
+    ``BEFORE UPDATE`` and ``BEFORE DELETE`` triggers (``APPEND_ONLY``).
+    """
     connection = sqlite3.connect(database)
     connection.row_factory = sqlite3.Row
-    connection.executescript(SCHEMA.read_text(encoding="utf-8"))
+    schema = SCHEMA.read_text(encoding="utf-8")
+    connection.executescript(schema)
+    for table, required in REBUILT.items():
+        _rebuild(connection, schema, table, required)
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
@@ -116,10 +164,13 @@ def transition(
     current = build["state"]
     if to_state not in TRANSITIONS[current]:
         raise StateError(f"build {build['build_id']} cannot move from {current} to {to_state}")
-    connection.execute(
+    updated = connection.execute(
         "UPDATE builds SET state = ?, updated_at = ? WHERE build_id = ? AND state = ?",
         (to_state, utc_now(), build["build_id"], current),
-    )
+    ).rowcount
+    if updated != 1:
+        raise StateError(f"build {build['build_id']} changed state concurrently; "
+                         f"it is no longer {current}")
     record_event(connection, build["build_id"], current, to_state, actor, reason, detail)
 
 
@@ -218,13 +269,15 @@ def record_decision(
     kind: str,
     reviewer_id: str,
     rationale: str,
+    evidence: dict[str, Any] | None = None,
 ) -> None:
     """Append a human decision. Blank or placeholder input is refused."""
     reviewer_id, rationale = require_human_input(reviewer_id, rationale)
     connection.execute(
         "INSERT INTO build_decisions (decision_id, build_id, kind, reviewer_id, rationale, "
-        "decided_at) VALUES (?, ?, ?, ?, ?, ?)",
-        (str(uuid4()), build_id, kind, reviewer_id, rationale, utc_now()),
+        "decided_at, evidence_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (str(uuid4()), build_id, kind, reviewer_id, rationale, utc_now(),
+         json.dumps(evidence or {}, sort_keys=True)),
     )
 
 

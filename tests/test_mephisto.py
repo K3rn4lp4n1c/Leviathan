@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from goetia.amon import screen_inventory
+from tests.screening_fakes import offline
 from mephisto import HandoffRejected, check_currency, validate_handoff
 
 FIXTURE = Path("tests/fixtures/grigori/handoff.json")
@@ -112,6 +113,9 @@ class CurrencyTest(unittest.TestCase):
 
 
 class GoetiaConformanceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        offline(self)
+
     def test_goetia_publishes_conforming_handoffs(self) -> None:
         with TemporaryDirectory() as directory:
             db = Path(directory) / "screening.sqlite3"

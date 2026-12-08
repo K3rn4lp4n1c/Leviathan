@@ -1,8 +1,7 @@
 """Provision, inspect, snapshot, and reset targets through an environment engine.
 
 Each engine runs the same lifecycle for one target instance: prepare the
-pinned artifacts (the connected step), create an internal network with no
-external route, start the instance on that network, check service health,
+pinned artifacts, create an internal network with no external route, start the instance on that network, check service health,
 verify isolation, snapshot, and reset from a snapshot.
 
 ``DockerEngine`` drives the Docker CLI. ``SimulatedEngine`` performs no
@@ -10,9 +9,23 @@ provisioning and marks everything it returns as simulated, so the workflow
 can be exercised without a container engine; simulated targets are never
 eligible for an Attacker handoff. VM and emulator engines are not yet
 implemented.
+
+Isolation is checked twice: by inspection (the network is ``--internal``,
+the target is attached to it alone, and no ports are published) and by an
+active egress probe. The probe runs a pinned BusyBox container inside the
+target's own network namespace (``--network container:<target>``) and
+tries a default route, DNS resolution, and TCP connections to public
+addresses. Any success, or a probe that could not run or report, marks the
+target as not isolated, which fails the build.
+
+Docker images are built with ``--network none``: base images are pulled
+by digest, but ``RUN`` steps cannot reach any network, so every file in a
+target arrives through the build context, where Grigori records where it
+came from.
 """
 
 import json
+import re
 import socket
 import subprocess
 import time
@@ -46,6 +59,9 @@ class Engine(Protocol):
     def stop(self, instance: str) -> None: ...
     def resume(self, instance: str) -> None: ...
     def inspect(self, instance: str) -> dict[str, Any]: ...
+    def logs(self, instance: str, tail: int) -> str: ...
+    def run_in(self, instance: str, command: list[str]) -> str: ...
+    def entry_check(self, instance: str, network: str, spec: dict[str, Any]) -> dict[str, Any]: ...
 
 
 def _run(command: list[str]) -> str:
@@ -58,6 +74,28 @@ def _run(command: list[str]) -> str:
     return completed.stdout
 
 
+PROBE_IMAGE = ("busybox@sha256:"
+               "a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4")
+PROBE_TCP = (("1.1.1.1", 443), ("8.8.8.8", 53), ("9.9.9.9", 443))
+PROBE_DNS = "example.com"
+
+
+def _probe_script() -> str:
+    lines = ['r() { if timeout 5 "$@" >/dev/null 2>&1; then echo reached; else echo blocked; fi; }',
+             'if ip route 2>/dev/null | grep -q "^default"; then echo default_route=reached; '
+             'else echo default_route=blocked; fi',
+             f'echo "dns_{PROBE_DNS}=$(r nslookup {PROBE_DNS})"']
+    lines += [f'echo "tcp_{host}_{port}=$(r nc -w 3 {host} {port} </dev/null)"'
+              for host, port in PROBE_TCP]
+    return "\n".join(lines)
+
+
+def probe_keys() -> list[str]:
+    """Return the result names an egress probe must report."""
+    return (["default_route", f"dns_{PROBE_DNS}"]
+            + [f"tcp_{host}_{port}" for host, port in PROBE_TCP])
+
+
 class DockerEngine:
     """Run targets as Docker containers on internal-only networks."""
 
@@ -67,14 +105,16 @@ class DockerEngine:
     def __init__(
         self,
         runner: Runner = _run,
-        secrets: frozenset[str] = frozenset(),
+        credentials: frozenset[str] = frozenset(),
         attempts: int = 10,
         delay: float = 3.0,
         sleep: Callable[[float], None] = time.sleep,
         connect: Callable[[str, int], None] | None = None,
+        probe_image: str = PROBE_IMAGE,
     ) -> None:
         self._runner = runner
-        self._secrets = secrets
+        self._credentials = credentials
+        self._probe_image = probe_image
         self._attempts = attempts
         self._delay = delay
         self._sleep = sleep
@@ -85,8 +125,8 @@ class DockerEngine:
         command = ["docker", *arguments]
         redacted = []
         for part in command:
-            for secret in self._secrets:
-                part = part.replace(secret, "<redacted>")
+            for credential in self._credentials:
+                part = part.replace(credential, "<redacted>")
             redacted.append(part)
         self.log.append(redacted)
         return self._runner(command)
@@ -121,7 +161,7 @@ class DockerEngine:
         context = (recipe_dir / build["context"]).resolve()
         if not context.is_relative_to(recipe_dir.resolve()):
             raise EngineError("build context escapes the recipe directory")
-        arguments = ["build", "--pull", "-t", tag]
+        arguments = ["build", "--pull", "--network", "none", "-t", tag]
         if build.get("dockerfile"):
             arguments += ["-f", str(context / build["dockerfile"])]
         self._docker(*arguments, str(context))
@@ -176,13 +216,38 @@ class DockerEngine:
         attached = json.loads(self._docker(
             "inspect", "--format", "{{json .NetworkSettings.Networks}}", instance) or "{}")
         published = self._docker("port", instance).strip()
+        egress = self.egress_probe(instance)
         return {
             "network_internal": internal,
             "networks": sorted(attached),
             "only_internal_network": sorted(attached) == [network],
             "published_ports": published.splitlines() if published else [],
-            "isolated": internal and sorted(attached) == [network] and not published,
+            "egress_probe": egress,
+            "isolated": internal and sorted(attached) == [network] and not published
+                        and egress["blocked"],
         }
+
+    def egress_probe(self, instance: str) -> dict[str, Any]:
+        """Try to reach outside from inside the target's network namespace."""
+        try:
+            output = self._docker(
+                "run", "--rm", "--network", f"container:{instance}",
+                "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+                self._probe_image, "sh", "-c", _probe_script())
+        except EngineError as error:
+            return {"image": self._probe_image, "blocked": False,
+                    "error": f"egress probe could not run: {str(error)[-300:]}"}
+        results = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        expected = probe_keys()
+        missing = [key for key in expected if results.get(key) not in ("reached", "blocked")]
+        reached = [key for key in expected if results.get(key) == "reached"]
+        report: dict[str, Any] = {"image": self._probe_image,
+                                  "results": {key: results.get(key) for key in expected},
+                                  "reached": reached,
+                                  "blocked": not reached and not missing}
+        if missing:
+            report["error"] = f"egress probe did not report: {', '.join(missing)}"
+        return report
 
     def snapshot(self, instance: str, reference: str) -> str:
         self._docker("commit", "--pause=true", instance, reference)
@@ -202,6 +267,36 @@ class DockerEngine:
         data = json.loads(self._docker("inspect", instance))[0]
         return {"state": data.get("State", {}).get("Status"), "image": data.get("Image"),
                 "networks": sorted(data.get("NetworkSettings", {}).get("Networks", {}))}
+
+    def run_in(self, instance: str, command: list[str]) -> str:
+        """Run a read-only command inside a target and return its output."""
+        return self._docker("exec", instance, *command)
+
+    def entry_check(self, instance: str, network: str, spec: dict[str, Any]) -> dict[str, Any]:
+        """Send one benign request to a target from a probe on its internal network."""
+        port = int(spec["port"])
+        if spec.get("protocol", "http") == "http":
+            request = f"{spec['method']} {spec['path']} HTTP/1.0\\r\\nHost: {instance}\\r\\n\\r\\n"
+            script = (f'printf "{request}" | timeout 15 nc -w 10 {instance} {port} | head -n 1')
+        else:
+            script = f"timeout 10 nc -w 5 {instance} {port} </dev/null && echo reachable"
+        output = self._docker(
+            "run", "--rm", "--network", network, "--security-opt", "no-new-privileges",
+            "--cap-drop", "ALL", self._probe_image, "sh", "-c", script).strip()
+        if spec.get("protocol", "http") == "http":
+            line = output.splitlines()[0] if output else ""
+            match = re.match(r"^HTTP/\d(?:\.\d)?\s+(\d{3})", line)
+            return {"reachable": bool(line), "http_status": int(match[1]) if match else None,
+                    "status_line": line[:120]}
+        return {"reachable": output.endswith("reachable")}
+
+    def logs(self, instance: str, tail: int) -> str:
+        completed = subprocess.run(["docker", "logs", "--tail", str(tail), instance],
+                                   capture_output=True, text=True, timeout=60, check=False)
+        output = completed.stdout + completed.stderr
+        for credential in self._credentials:
+            output = output.replace(credential, "<redacted>")
+        return output
 
 
 class SimulatedEngine:
@@ -235,7 +330,8 @@ class SimulatedEngine:
 
     def isolation(self, instance: str, network: str) -> dict[str, Any]:
         return {"network_internal": True, "networks": [network], "only_internal_network": True,
-                "published_ports": [], "isolated": True}
+                "published_ports": [], "egress_probe": {"simulated": True, "blocked": True},
+                "isolated": True}
 
     def snapshot(self, instance: str, reference: str) -> str:
         self.log.append(["simulate", "snapshot", instance, reference])
@@ -257,6 +353,15 @@ class SimulatedEngine:
     def inspect(self, instance: str) -> dict[str, Any]:
         return {"state": self._state.get(instance, "unknown"), "image": None,
                 "networks": [], "simulated": True}
+
+    def logs(self, instance: str, tail: int) -> str:
+        return f"simulated: no logs for {instance}"
+
+    def run_in(self, instance: str, command: list[str]) -> str:
+        raise EngineError("simulated targets have no files to inspect")
+
+    def entry_check(self, instance: str, network: str, spec: dict[str, Any]) -> dict[str, Any]:
+        raise EngineError("simulated targets cannot be probed")
 
 
 ENGINES: dict[str, type] = {"docker": DockerEngine}

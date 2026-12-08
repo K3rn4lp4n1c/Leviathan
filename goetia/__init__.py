@@ -13,7 +13,8 @@ main() returns the newest active batch or collects a fresh one.
 If the registry disagrees with the archived batches, run
 ``python -m goetia --reindex`` to rebuild it from authenticated archive headers.
 The CLI can screen Exploit-DB and Metasploit metadata and review split signals
-without downloading exploit or module code.
+without downloading exploit or module code. ``vassago`` screens and hands off
+one named CVE outside the daily window through the same path.
 """
 
 from goetia.paimon import main as main

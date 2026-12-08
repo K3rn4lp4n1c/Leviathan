@@ -19,6 +19,6 @@
   "problem_types": [],
   "references": [{"url": "https://example.test/advisory", "tags": ["vendor-advisory"]}],
   "advisories": [{"url": "https://example.test/advisory", "tags": ["vendor-advisory"]}],
-  "fix_references": [{"url": "https://example.test/fix", "tags": ["patch"]}],
+  "fix_references": [{"url": "https://example.test/fix", "tags": ["patch"]}, {"url": "https://github.com/example/httpd/commit/0123456789abcdef0123456789abcdef01234567", "tags": ["patch"]}],
   "nvd": {}
 }

@@ -1,5 +1,5 @@
 {
-  "recipe_version": "1",
+  "recipe_version": "2",
   "cve_id": "CVE-2099-0001",
   "environment": "container",
   "engine": "docker",
@@ -47,20 +47,42 @@
     },
     "control": null
   },
-  "attacker_brief": {
-    "summary": "An HTTP service is reachable on the target.",
-    "entrypoints": [
-      {
-        "service": "http",
-        "port": 8080
-      }
+  "attack_surface": {
+    "entry_point": "The HTTP administration endpoint named in the vendor documentation (fictional fixture).",
+    "reference": "https://example.test/docs/install",
+    "ports": [
+      8080
     ]
   },
-  "secrets": [
+  "target_credentials": [
     "fixture-admin-secret"
   ],
   "known_deviations": [
     "Runs in a container rather than on the vendor's reference appliance."
   ],
-  "control_infeasible_reason": "No fixed release is published yet (fictional fixture)."
+  "control_infeasible_reason": "No fixed release is published yet (fictional fixture).",
+  "fidelity": {
+    "label": "faithful",
+    "justification": "Affected product and version in the documented default configuration (fictional fixture)."
+  },
+  "consistency": {
+    "version_command": [
+      "cat",
+      "/opt/httpd/VERSION"
+    ],
+    "version_pattern": "(\\S+)",
+    "fix_url": "https://github.com/example/httpd/commit/0123456789abcdef0123456789abcdef01234567",
+    "fix_files": {
+      "src/auth.c": "/opt/httpd/src/auth.c"
+    },
+    "entry_check": {
+      "port": 8080,
+      "protocol": "http",
+      "method": "GET",
+      "path": "/",
+      "expect_status": [
+        200
+      ]
+    }
+  }
 }

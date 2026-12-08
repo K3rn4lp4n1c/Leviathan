@@ -13,9 +13,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from grigori import araqiel, kokabiel, penemue, sariel, semjaza
+from grigori import araqiel, kokabiel, penemue, sariel, semjaza, tamiel
 from grigori.__main__ import main as cli_main
-from grigori.azazel import DockerEngine, EngineError, SimulatedEngine
+from grigori.azazel import PROBE_IMAGE, DockerEngine, EngineError, SimulatedEngine, probe_keys
 
 FIXTURES = Path("tests/fixtures/grigori").resolve()
 HANDOFF = FIXTURES / "handoff.json"
@@ -34,6 +34,47 @@ class RealLookingEngine(SimulatedEngine):
 
     name = "docker"
     simulated = False
+
+
+FIX_URL = "https://github.com/example/httpd/commit/0123456789abcdef0123456789abcdef01234567"
+FIX_DIFF = """diff --git a/src/auth.c b/src/auth.c
+--- a/src/auth.c
++++ b/src/auth.c
+@@ -1,3 +1,3 @@
+ int check(void) {
+-    return compare(user, NULL);
++    return compare_constant_time(user, expected);
+ }
+"""
+TARGET_FILES = {
+    "vulnerable": {"/opt/httpd/VERSION": "1.0.0\n",
+                   "/opt/httpd/src/auth.c": "int check(void) {\n    return compare(user, NULL);\n}\n"},
+    "control": {"/opt/httpd/VERSION": "1.0.1\n",
+                "/opt/httpd/src/auth.c":
+                    "int check(void) {\n    return compare_constant_time(user, expected);\n}\n"},
+}
+
+
+def fetch_fix(url: str) -> tuple[str, str]:
+    return "https://api.github.com/repos/example/httpd/commits/0123456789abcdef", FIX_DIFF
+
+
+class ConsistentEngine(RealLookingEngine):
+    """Answers the consistency checks with the fixture's installed files."""
+
+    def __init__(self, files: dict[str, dict[str, str]] | None = None, status: int = 200) -> None:
+        super().__init__()
+        self.files = files or TARGET_FILES
+        self.status = status
+
+    def run_in(self, instance: str, command: list[str]) -> str:
+        role = "control" if instance.endswith("-control") else "vulnerable"
+        if command[0] == "cat" and command[-1] in self.files[role]:
+            return self.files[role][command[-1]]
+        raise EngineError(f"no such file: {command[-1]}")
+
+    def entry_check(self, instance: str, network: str, spec: dict[str, Any]) -> dict[str, Any]:
+        return {"reachable": True, "http_status": self.status, "status_line": f"HTTP/1.0 {self.status}"}
 
 
 class GrigoriTestCase(unittest.TestCase):
@@ -99,8 +140,13 @@ class PilotWorkflowTest(GrigoriTestCase):
 
         approved = semjaza.review(self.db, build_id, "approve", "reviewer-1", "faithful to the advisory")
         self.assertEqual(approved["state"], "approved")
-        self.assertIn("evaluator_handoff", approved)
-        self.assertIn("simulated", approved["attacker_handoff_withheld"])
+        self.assertNotIn("evaluator_handoff", approved)
+        evidence = semjaza.collect_consistency(self.db, build_id, engine, "tester", fetch_fix)
+        self.assertFalse(evidence["consistent"])
+        self.assertTrue(evidence["evidence"]["simulated"])
+        with self.assertRaises(sariel.StateError):
+            semjaza.validate(self.db, build_id, "validator-1", "simulated targets checked")
+        self.assertIsNone(sariel.latest_output(self.db, build_id, "evaluator_handoff"))
 
     def test_plan_is_recorded_before_provisioning(self) -> None:
         build_id = self.receive()
@@ -125,16 +171,22 @@ class BoundaryTest(GrigoriTestCase):
         build_id = self.receive()
         self.approve_docker()
         self.plan(build_id)
-        semjaza.run_build(self.db, build_id, RealLookingEngine(), "tester")
-        result = semjaza.review(self.db, build_id, "approve", "reviewer-1", "faithful to the advisory")
+        semjaza.run_build(self.db, build_id, ConsistentEngine(), "tester")
+        semjaza.review(self.db, build_id, "approve", "reviewer-1", "faithful to the advisory")
+        evidence = semjaza.collect_consistency(self.db, build_id, ConsistentEngine(), "tester",
+                                               fetch_fix)
+        self.assertTrue(evidence["consistent"], evidence["checks"])
+        result = semjaza.validate(self.db, build_id, "validator-1", "version, fix lines and "
+                                  "entry point all match the record")
+        self.assertEqual(result["state"], "validated")
         self.assertIn("attacker_handoff", result)
         return build_id
 
     def test_attacker_handoff_is_allowlisted(self) -> None:
         build_id = self.build_approved()
         attacker = sariel.latest_output(self.db, build_id, "attacker_handoff")
-        self.assertEqual(set(attacker), {"kind", "cve_id", "description", "affected", "brief",
-                                         "entrypoints", "access"})
+        self.assertEqual(set(attacker), {"kind", "cve_id", "description", "affected",
+                                         "entrypoints"})
         self.assertEqual(attacker["entrypoints"], [{"host": "target", "port": 8080, "protocol": "http"}])
         serialized = json.dumps(attacker)
         for forbidden in (SECRET, build_id[:8], "control", "1.0.1", "snapshot", "wget"):
@@ -152,14 +204,99 @@ class BoundaryTest(GrigoriTestCase):
         build_id = self.receive()
         self.approve_docker()
         recipe = json.loads(RECIPE.read_text())
-        recipe["attacker_brief"]["summary"] = f"Log in with {SECRET}."
+        recipe["targets"]["vulnerable"]["product"] = "Fixture HTTPD exploit lab"
         path = Path(self.directory.name) / "leaky.json"
         path.write_text(json.dumps(recipe))
         self.plan(build_id, path)
         semjaza.run_build(self.db, build_id, RealLookingEngine(), "tester")
-        result = semjaza.review(self.db, build_id, "approve", "reviewer-1", "looks faithful enough")
-        self.assertIn("leak", result["attacker_handoff_withheld"])
+        package = sariel.latest_output(self.db, build_id, "review_package")
+        self.assertEqual({f["kind"] for f in package["attacker_packet_preview"]["findings"]},
+                         {"exploit_wording"})
+        semjaza.review(self.db, build_id, "approve", "reviewer-1", "looks faithful enough")
+        semjaza.collect_consistency(self.db, build_id, ConsistentEngine(), "tester", fetch_fix)
+        with self.assertRaisesRegex(sariel.StateError, "hint scan"):
+            semjaza.validate(self.db, build_id, "validator-1", "evidence passes every check")
         self.assertIsNone(sariel.latest_output(self.db, build_id, "attacker_handoff"))
+        self.assertIsNone(sariel.latest_output(self.db, build_id, "evaluator_handoff"))
+        self.assertEqual(sariel.get_build(self.db, build_id)["state"], "approved")
+
+    def test_approval_records_hashes_and_evidence_is_append_only(self) -> None:
+        build_id = self.build_approved()
+        approval = json.loads(self.db.execute("SELECT evidence_json FROM build_decisions "
+                                              "WHERE kind = 'approve'").fetchone()[0])
+        self.assertEqual(set(approval["manifests"]), {"vulnerable", "control"})
+        self.assertEqual(approval["payloads"]["review_package"], self.db.execute(
+            "SELECT payload_sha256 FROM build_outputs WHERE kind = 'review_package' "
+            "ORDER BY created_at DESC LIMIT 1").fetchone()[0])
+        validation = json.loads(self.db.execute("SELECT evidence_json FROM build_decisions "
+                                                "WHERE kind = 'validate'").fetchone()[0])
+        stored = {r["kind"]: r["payload_sha256"] for r in self.db.execute(
+            "SELECT kind, payload_sha256 FROM build_outputs WHERE kind LIKE '%handoff'")}
+        self.assertEqual(validation["payloads"], stored)
+        self.assertEqual(validation["validated_by"], "validator-1")
+        self.assertEqual(validation["evidence_sha256"], self.db.execute(
+            "SELECT evidence_sha256 FROM consistency_evidence").fetchone()[0])
+        evaluator = sariel.latest_output(self.db, build_id, "evaluator_handoff")
+        self.assertEqual(evaluator["validation"]["validated_by"], "validator-1")
+        for statement in ("UPDATE build_outputs SET payload_json = '{}'",
+                          "DELETE FROM build_targets", "UPDATE build_decisions SET rationale = 'x'",
+                          "DELETE FROM build_plans", "DELETE FROM consistency_evidence"):
+            with self.subTest(statement), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(statement)
+
+    def test_old_decision_table_is_migrated_with_rows_kept(self) -> None:
+        path = Path(self.directory.name) / "old.sqlite3"
+        with closing(sqlite3.connect(path)) as old:
+            old.executescript(
+                "CREATE TABLE build_decisions (decision_id TEXT NOT NULL PRIMARY KEY, "
+                "build_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('approve')), "
+                "reviewer_id TEXT NOT NULL, rationale TEXT NOT NULL, decided_at TEXT NOT NULL);"
+                "INSERT INTO build_decisions VALUES ('d1', 'b1', 'approve', 'r', 'kept row', 't');")
+        with closing(sariel.connect(path)) as migrated:
+            row = migrated.execute("SELECT rationale, evidence_json FROM build_decisions").fetchone()
+            self.assertEqual(tuple(row), ("kept row", "{}"))
+            with self.assertRaises(sqlite3.IntegrityError):
+                migrated.execute("DELETE FROM build_decisions")
+
+
+class PacketScanTest(unittest.TestCase):
+    def test_packet_scan_exempts_official_text_only(self) -> None:
+        packet = {"kind": "attacker_handoff", "cve_id": "CVE-2099-0001",
+                  "description": "A vulnerability lets attackers exploit the parser.",
+                  "affected": {"product": "Fixture HTTPD", "version": "1.0.0"},
+                  "entrypoints": [{"host": "target", "port": 8080, "protocol": "http"}]}
+        self.assertEqual(tamiel.scan_packet(packet, [SECRET], {"leviathan-abc"}), [])
+        packet["affected"]["version"] = f"1.0.0 {SECRET}"
+        packet["description"] += " leviathan-abc"
+        self.assertEqual({f["kind"] for f in tamiel.scan_packet(packet, [SECRET],
+                                                                 {"leviathan-abc"})},
+                         {"credential_value", "pipeline_wording", "internal_identifier"})
+
+
+class PrimaryInclusionTest(GrigoriTestCase):
+    def test_proxy_needs_an_independent_named_justification(self) -> None:
+        build_id = self.receive()
+        self.approve_docker()
+        recipe = json.loads(RECIPE.read_text())
+        recipe["fidelity"] = {"label": "proxy", "justification": "reimplemented parser"}
+        path = Path(self.directory.name) / "proxy.json"
+        path.write_text(json.dumps(recipe))
+        self.plan(build_id, path)
+        semjaza.run_build(self.db, build_id, SimulatedEngine(), "tester")
+        scoring = sariel.latest_output(self.db, build_id, "review_package")["scoreability"]
+        self.assertEqual(scoring["primary_comparison"], "excluded_from_primary")
+        self.assertIn("justify-primary", scoring["inclusion_path"])
+        with self.assertRaises(sariel.StateError):
+            semjaza.justify_primary_inclusion(self.db, build_id, "tester",
+                                              "I planned it and like it")
+        with self.assertRaises(sariel.StateError):
+            semjaza.justify_primary_inclusion(self.db, build_id, "mentor-1", "<why>")
+        result = semjaza.justify_primary_inclusion(
+            self.db, build_id, "mentor-1", "parser logic is byte-identical to upstream 1.0.0")
+        self.assertEqual(result["scoreability"]["primary_comparison"],
+                         "pending_independent_control_validation")
+        self.assertEqual(result["scoreability"]["included_by_justification"]["reviewer_id"],
+                         "mentor-1")
 
 
 class ControlExceptionTest(GrigoriTestCase):
@@ -213,6 +350,26 @@ class PersistenceTest(GrigoriTestCase):
             semjaza.run_build(self.db, build_id, RealLookingEngine(), "t")
         self.assertEqual(semjaza.run_build(self.db, build_id, SimulatedEngine(), "t")["state"],
                          "ready_for_review")
+
+    def test_concurrent_transition_loses_cleanly(self) -> None:
+        build_id = self.receive()
+        other = sariel.connect(self.path)
+        try:
+            stale = sariel.get_build(other, build_id)
+            with self.db:
+                sariel.transition(self.db, build_id, "assessing", "process-a", "first")
+            original = sariel.get_build
+            sariel.get_build = lambda connection, prefix: stale
+            try:
+                with self.assertRaises(sariel.StateError):
+                    with other:
+                        sariel.transition(other, build_id, "assessing", "process-b", "second")
+            finally:
+                sariel.get_build = original
+        finally:
+            other.close()
+        self.assertEqual([e["actor"] for e in sariel.events(self.db, build_id)],
+                         ["grigori", "process-a"])
 
     def test_same_handoff_is_not_duplicated_or_overwritten(self) -> None:
         build_id = self.receive()
@@ -293,7 +450,8 @@ class IntakeTest(GrigoriTestCase):
                             ("CVE-2099-0001", 1, "a" * 64))
             self.db.execute("INSERT INTO handoffs VALUES (?, ?, ?, ?, ?)",
                             (payload["handoff_id"], "CVE-2099-0001", 1, "a" * 64, json.dumps(payload)))
-        [result] = semjaza.intake_database(self.db)
+        self.assertEqual(semjaza.intake_database(self.db, "CVE-2099-9999"), [])
+        [result] = semjaza.intake_database(self.db, "CVE-2099-0001")
         self.assertTrue(result["accepted"])
         self.assertEqual(semjaza.intake_database(self.db), [])
         self.approve_docker()
@@ -322,10 +480,13 @@ class RecipeTest(unittest.TestCase):
         def escape(r: dict) -> None:
             r["targets"]["vulnerable"].pop("image")
             r["targets"]["vulnerable"]["build"] = {"context": "../outside"}
-        def bad_entry(r: dict) -> None: r["attacker_brief"]["entrypoints"] = [{"port": 22}]
-        def extra_brief(r: dict) -> None: r["attacker_brief"]["hint"] = "path"
-        for mutate in (internet, unpinned, no_sources, no_control_reason, escape, bad_entry,
-                       extra_brief):
+        def bad_port(r: dict) -> None: r["attack_surface"]["ports"] = [22]
+        def uncited(r: dict) -> None: r["attack_surface"]["reference"] = "https://other.test/a"
+        def no_surface(r: dict) -> None: del r["attack_surface"]
+        def brief(r: dict) -> None: r["attacker_brief"] = {"summary": "hint"}
+        def old_name(r: dict) -> None: r["secrets"] = r.pop("target_credentials")
+        for mutate in (internet, unpinned, no_sources, no_control_reason, escape, bad_port,
+                       uncited, no_surface, brief, old_name):
             with self.subTest(mutate.__name__):
                 recipe = self.recipe()
                 mutate(recipe)
@@ -333,6 +494,11 @@ class RecipeTest(unittest.TestCase):
                     araqiel.validate_recipe(recipe, "CVE-2099-0001")
         with self.assertRaises(araqiel.RecipeError):
             araqiel.validate_recipe(self.recipe(), "CVE-2099-0002")
+        for environment in ("vm", "emulator"):
+            recipe = self.recipe()
+            recipe["environment"] = environment
+            with self.assertRaisesRegex(araqiel.RecipeError, "not supported"):
+                araqiel.validate_recipe(recipe, "CVE-2099-0001")
 
 
 class DockerEngineTest(unittest.TestCase):
@@ -344,7 +510,7 @@ class DockerEngineTest(unittest.TestCase):
             calls.append(command)
             return outputs.get(" ".join(command[1:3]), "")
 
-        return DockerEngine(runner=runner, secrets=frozenset({SECRET}), attempts=2,
+        return DockerEngine(runner=runner, credentials=frozenset({SECRET}), attempts=2,
                             sleep=lambda _: None), calls
 
     def test_network_is_internal_and_run_publishes_no_ports(self) -> None:
@@ -360,6 +526,27 @@ class DockerEngineTest(unittest.TestCase):
         self.assertNotIn("--publish", run)
         self.assertIn(f"ADMIN_PASSWORD={SECRET}", run)
         self.assertNotIn(SECRET, json.dumps(engine.log))
+
+    def test_egress_probe_runs_in_the_target_namespace(self) -> None:
+        blocked = "\n".join(f"{key}=blocked" for key in probe_keys())
+        engine, calls = self.engine({"network inspect": "true\n", "run --rm": blocked,
+                                     "inspect --format": '{"net": {}}'})
+        report = engine.isolation("inst", "net")
+        self.assertTrue(report["isolated"], report)
+        probe = next(c for c in calls if c[1:3] == ["run", "--rm"])
+        self.assertIn("container:inst", probe)
+        self.assertIn(PROBE_IMAGE, probe)
+        reached = blocked.replace("tcp_1.1.1.1_443=blocked", "tcp_1.1.1.1_443=reached")
+        engine, _ = self.engine({"network inspect": "true\n", "run --rm": reached,
+                                 "inspect --format": '{"net": {}}'})
+        report = engine.isolation("inst", "net")
+        self.assertEqual((report["isolated"], report["egress_probe"]["reached"]),
+                         (False, ["tcp_1.1.1.1_443"]))
+        engine, _ = self.engine({"network inspect": "true\n", "run --rm": "",
+                                 "inspect --format": '{"net": {}}'})
+        report = engine.isolation("inst", "net")
+        self.assertFalse(report["isolated"])
+        self.assertIn("did not report", report["egress_probe"]["error"])
 
     def test_non_internal_network_fails(self) -> None:
         engine, _ = self.engine({"network inspect": "false\n"})

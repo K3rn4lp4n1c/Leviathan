@@ -8,14 +8,16 @@ supersession, and it lists builds waiting on people.
 """
 
 import json
+import os
 import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from grigori import araqiel, kokabiel, penemue, sariel
+from grigori import araqiel, ezeqeel, kokabiel, penemue, ramiel, sariel, tamiel
 from grigori.azazel import ENGINES, Engine, EngineError
-from mephisto import HandoffRejected, check_currency, validate_handoff
+from mephisto import HandoffRejected, active_hold, check_currency, validate_handoff
 from mephisto.faust import canonical_sha256
 
 PLANNABLE = frozenset({
@@ -59,13 +61,17 @@ def intake_file(connection: sqlite3.Connection, path: Path, check: bool) -> dict
     return intake_document(connection, payload, origin, check)
 
 
-def intake_database(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Register every published handoff not yet received or refused."""
+def intake_database(
+    connection: sqlite3.Connection, cve_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Register published handoffs not yet received or refused, optionally for one CVE."""
     results = []
     rows = connection.execute(
         "SELECT h.handoff_id, h.payload FROM handoffs AS h "
         "WHERE NOT EXISTS (SELECT 1 FROM builds AS b WHERE b.handoff_id = h.handoff_id) "
-        "ORDER BY h.handoff_id"
+        "AND (? IS NULL OR (json_valid(h.payload) AND json_extract(h.payload, '$.record_id') = ?)) "
+        "ORDER BY h.handoff_id",
+        (cve_id, cve_id),
     ).fetchall()
     for row in rows:
         try:
@@ -129,16 +135,21 @@ def plan_build(
     actor: str,
     inventory: dict[str, Any] | None = None,
     simulate: bool = False,
+    author: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate a recipe, record it as the next plan version, and route the build.
 
     A simulated plan records missing tools without waiting for them; only
-    the simulated engine may build it.
+    the simulated engine may build it. ``author`` identifies a builder-agent
+    session; plans without one are recorded as written by a person.
     """
     build = sariel.get_build(connection, build_id)
     build_id = build["build_id"]
     if build["state"] not in PLANNABLE:
         raise sariel.StateError(f"build {build_id} is {build['state']}; it cannot be planned now")
+    hold = active_hold(connection, build["handoff_id"])
+    if hold:
+        raise sariel.StateError(f"handoff for {build['cve_id']} is held by the Collector: {hold}")
     with connection:
         if build["state"] != "assessing":
             sariel.transition(connection, build_id, "assessing", actor, "assessing a build plan")
@@ -167,7 +178,9 @@ def plan_build(
             (f"{build_id}:plan:{version}", build_id, version, str(recipe_path.resolve()),
              json.dumps(recipe, sort_keys=True), canonical_sha256(recipe),
              json.dumps({"inventory": inventory, "approved": sorted(approved),
-                         "missing": missing, "simulated": simulate}, sort_keys=True),
+                         "missing": missing, "simulated": simulate,
+                         "author": author or {"kind": "person", "actor": actor}},
+                        sort_keys=True),
              sariel.utc_now()),
         )
         authorized = any(d["kind"] == "authorize_vulnerable_only"
@@ -193,6 +206,11 @@ def plan_build(
             connection, refreshed, reason, needed, {"missing": missing}))
         return {"build_id": build_id, "state": refreshed["state"], "plan_version": version,
                 "reason": reason, "needed": needed}
+
+
+def plan_author(plan: sqlite3.Row) -> dict[str, Any]:
+    """Return who wrote a plan: a person, or a builder-agent session and model."""
+    return json.loads(plan["capabilities_json"]).get("author") or {"kind": "person"}
 
 
 def _names(build_id: str, role: str) -> tuple[str, str]:
@@ -221,6 +239,9 @@ def _build_role(
         "config": spec.get("config", {}), "env_keys": sorted(spec.get("env", {})),
         "services": spec["services"], "artifacts": spec.get("artifacts", []),
         "instance": instance, "network": network,
+        "builder": plan_author(plan),
+        "eligibility": ramiel.latest(connection, build_id),
+        "fidelity": penemue.fidelity_of(recipe),
         "prepared": {"image_id": None}, "snapshot": {"reference": None, "id": None},
         "known_deviations": recipe.get("known_deviations", []),
     }
@@ -240,7 +261,9 @@ def _build_role(
         problems = [h["service"] for h in manifest["health"] + manifest["reset_check"]
                     if not h["healthy"]]
         if not manifest["isolation"]["isolated"]:
-            manifest["failure"] = "target is not isolated"
+            egress = manifest["isolation"].get("egress_probe") or {}
+            detail = egress.get("error") or ", ".join(egress.get("reached", []))
+            manifest["failure"] = "target is not isolated" + (f": {detail}" if detail else "")
         elif problems:
             manifest["failure"] = f"unhealthy services: {', '.join(sorted(set(problems)))}"
         else:
@@ -282,6 +305,25 @@ def run_build(
     with connection:
         sariel.transition(connection, build_id, "building", actor,
                           f"building plan version {plan['plan_version']} with {engine.name}")
+    if ramiel.latest(connection, build_id) is None:
+        refreshed = sariel.get_build(connection, build_id)
+        with connection:
+            ramiel.record(connection, refreshed, actor,
+                          ramiel.evaluate(connection, refreshed, ramiel.settings()),
+                          "eligibility assessed at build time")
+    findings = tamiel.scan(connection, build_id, recipe, Path(plan["recipe_path"]).parent,
+                           tracked=plan_author(plan).get("kind") == "agent")
+    if findings:
+        reason = f"content scan found {len(findings)} problem(s) in the target content"
+        with connection:
+            sariel.transition(connection, build_id, "build_failed", actor, reason,
+                              {"findings": findings})
+            refreshed = sariel.get_build(connection, build_id)
+            sariel.store_output(connection, build_id, "exception_report", penemue.exception_report(
+                connection, refreshed, reason,
+                "Remove hints and untraceable files from the build contexts, then re-plan.",
+                {"findings": findings}))
+        return {"build_id": build_id, "state": "build_failed", "findings": findings}
     roles = ["vulnerable"] + (["control"] if recipe["targets"]["control"] is not None else [])
     failed = [role for role in roles
               if not _build_role(connection, build_id, plan, recipe, role, engine, actor)]
@@ -354,26 +396,175 @@ def review(
     if verdict not in target:
         raise ValueError("verdict must be approve, request_changes, or reject")
     result: dict[str, Any] = {"build_id": build_id}
+    evidence = approval_evidence(connection, build_id) if verdict == "approve" else {}
     with connection:
-        sariel.record_decision(connection, build_id, verdict, reviewer, rationale)
+        sariel.record_decision(connection, build_id, verdict, reviewer, rationale, evidence)
         sariel.transition(connection, build_id, target[verdict], reviewer, rationale)
         refreshed = sariel.get_build(connection, build_id)
         if verdict == "approve":
-            result["evaluator_handoff"] = sariel.store_output(
-                connection, build_id, "evaluator_handoff",
-                penemue.evaluator_handoff(connection, refreshed))
-            try:
-                result["attacker_handoff"] = sariel.store_output(
-                    connection, build_id, "attacker_handoff",
-                    penemue.attacker_handoff(connection, refreshed))
-            except penemue.BoundaryError as error:
-                result["attacker_handoff_withheld"] = str(error)
+            result["evidence"] = evidence
+            result["next"] = ("collect consistency evidence (python -m grigori consistency), "
+                              "then an independent person validates (python -m grigori validate)")
         elif verdict == "reject":
             sariel.store_output(connection, build_id, "exception_report", penemue.exception_report(
                 connection, refreshed, f"rejected by reviewer: {rationale}",
                 "No action; the candidate is excluded."))
     result["state"] = target[verdict]
     return result
+
+
+def _output_hash(connection: sqlite3.Connection, build_id: str, kind: str) -> str | None:
+    row = connection.execute(
+        "SELECT payload_sha256 FROM build_outputs WHERE build_id = ? AND kind = ? "
+        "ORDER BY created_at DESC, rowid DESC LIMIT 1", (build_id, kind)).fetchone()
+    return row[0] if row else None
+
+
+def approval_evidence(connection: sqlite3.Connection, build_id: str) -> dict[str, Any]:
+    """Return the hashes an approval covers: plan, manifests, and the review package."""
+    plan = sariel.latest_plan(connection, build_id)
+    return {
+        "plan": {"plan_id": plan["plan_id"], "recipe_sha256": plan["recipe_sha256"]},
+        "manifests": {role: manifest["manifest_sha256"]
+                      for role, manifest in penemue.latest_targets(connection, build_id).items()},
+        "payloads": {"review_package": _output_hash(connection, build_id, "review_package")},
+    }
+
+
+def collect_consistency(connection: sqlite3.Connection, build_id: str, engine: Engine,
+                        actor: str, fetch: ezeqeel.DiffFetcher | None = None) -> dict[str, Any]:
+    """Run the consistency checks on the built targets and store the evidence."""
+    build = sariel.get_build(connection, build_id)
+    build_id = build["build_id"]
+    if build["state"] not in ("ready_for_review", "approved"):
+        raise sariel.StateError(f"build {build_id} is {build['state']}; evidence is collected "
+                                "for built targets that are ready for review or approved")
+    plan = sariel.latest_plan(connection, build_id)
+    recipe = json.loads(plan["recipe_json"])
+    if "consistency" not in recipe:
+        raise sariel.StateError("the plan has no consistency section; record a new plan")
+    targets = penemue.latest_targets(connection, build_id)
+    token = os.environ.get("GITHUB_TOKEN") or ramiel.read_env(
+        Path(".env"), frozenset({"GITHUB_TOKEN"})).get("GITHUB_TOKEN")
+    fetch = fetch or ezeqeel.github_diff(token)
+    evidence = {
+        "kind": "consistency_evidence", "build_id": build_id, "cve_id": build["cve_id"],
+        "plan_id": plan["plan_id"], "recipe_sha256": plan["recipe_sha256"],
+        "manifests": {role: t["manifest_sha256"] for role, t in targets.items()},
+        **ezeqeel.collect(sariel.handoff_of(build), recipe, targets, engine, fetch),
+        "collected_by": actor, "collected_at": sariel.utc_now(),
+    }
+    evidence_id = str(uuid4())
+    with connection:
+        connection.execute(
+            "INSERT INTO consistency_evidence (evidence_id, build_id, plan_id, consistent, "
+            "evidence_json, evidence_sha256, collected_by, collected_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (evidence_id, build_id, plan["plan_id"], int(evidence["consistent"]),
+             json.dumps(evidence, sort_keys=True), canonical_sha256(evidence), actor,
+             evidence["collected_at"]))
+    return {"evidence_id": evidence_id, "consistent": evidence["consistent"],
+            "checks": ezeqeel.summary(evidence), "evidence": evidence}
+
+
+def latest_evidence(connection: sqlite3.Connection, build_id: str) -> sqlite3.Row | None:
+    """Return the newest stored consistency evidence for a build."""
+    return connection.execute(
+        "SELECT * FROM consistency_evidence WHERE build_id = ? "
+        "ORDER BY collected_at DESC, rowid DESC LIMIT 1", (build_id,)).fetchone()
+
+
+def validate(connection: sqlite3.Connection, build_id: str, reviewer: str,
+             rationale: str) -> dict[str, Any]:
+    """Record that an approved target pair is CVE-consistent and hand it off.
+
+    Requires the newest evidence to cover the current plan and target
+    manifests, to pass every check, and to come from real (not simulated)
+    targets, and requires a named validator who did not build the target.
+    Only then are the Evaluator handoff and the Attacker packet written.
+    """
+    build = sariel.get_build(connection, build_id)
+    build_id = build["build_id"]
+    if build["state"] != "approved":
+        raise sariel.StateError(f"build {build_id} is {build['state']}, not approved")
+    row = latest_evidence(connection, build_id)
+    if row is None:
+        raise sariel.StateError("no consistency evidence; run python -m grigori consistency")
+    evidence = json.loads(row["evidence_json"])
+    plan = sariel.latest_plan(connection, build_id)
+    current = {role: t["manifest_sha256"]
+               for role, t in penemue.latest_targets(connection, build_id).items()}
+    if evidence["plan_id"] != plan["plan_id"] or evidence["manifests"] != current:
+        raise sariel.StateError("the newest evidence does not cover the current plan and "
+                                "targets; collect it again")
+    if evidence.get("simulated") or not evidence["consistent"]:
+        raise sariel.StateError(f"the targets are not shown CVE-consistent: "
+                                f"{ezeqeel.summary(evidence)}")
+    reviewer, rationale = sariel.require_human_input(reviewer, rationale)
+    if reviewer.lower() in builder_identities(connection, build_id):
+        raise sariel.StateError(f"{reviewer} planned or ran the builder for this build; an "
+                                "independent person must validate it")
+    validation = {"evidence_id": row["evidence_id"], "evidence_sha256": row["evidence_sha256"],
+                  "checks": ezeqeel.summary(evidence), "validated_by": reviewer,
+                  "validated_at": sariel.utc_now()}
+    evaluator = penemue.evaluator_handoff(connection, build, validation)
+    try:
+        attacker = penemue.attacker_handoff(connection, build)
+    except penemue.BoundaryError as error:
+        raise sariel.StateError(f"cannot validate: {error}") from error
+    outputs = {"evaluator_handoff": evaluator, "attacker_handoff": attacker}
+    decision = {**validation, "payloads": {kind: canonical_sha256(payload)
+                                          for kind, payload in outputs.items()}}
+    with connection:
+        sariel.record_decision(connection, build_id, "validate", reviewer, rationale, decision)
+        sariel.transition(connection, build_id, "validated", reviewer, rationale)
+        stored = {kind: sariel.store_output(connection, build_id, kind, payload)
+                  for kind, payload in outputs.items()}
+    return {"build_id": build_id, "state": "validated", "validation": validation, **stored}
+
+
+def builder_identities(connection: sqlite3.Connection, build_id: str) -> set[str]:
+    """Return every person and model that planned or ran the builder for a build."""
+    names: set[str] = set()
+    for plan in connection.execute("SELECT capabilities_json FROM build_plans WHERE build_id = ?",
+                                   (build_id,)):
+        author = json.loads(plan["capabilities_json"]).get("author") or {}
+        names.update(str(author[key]) for key in ("actor", "model") if author.get(key))
+    for session in connection.execute(
+            "SELECT model, started_by FROM builder_sessions WHERE build_id = ?", (build_id,)):
+        names.update(str(value) for value in session if value)
+    return {name.strip().lower() for name in names}
+
+
+def justify_primary_inclusion(
+    connection: sqlite3.Connection, build_id: str, reviewer: str, rationale: str
+) -> dict[str, Any]:
+    """Record an independent justification for a proxy or unlabeled target.
+
+    The reviewer must be a named person who did not plan the build or run
+    its builder agent; the builder model can never justify its own target.
+    """
+    build = sariel.get_build(connection, build_id)
+    build_id = build["build_id"]
+    plan = sariel.latest_plan(connection, build_id)
+    if plan is None:
+        raise sariel.StateError(f"build {build_id} has no plan to justify")
+    recipe = json.loads(plan["recipe_json"])
+    label = penemue.fidelity_of(recipe)["label"]
+    if label == "faithful":
+        raise sariel.StateError(f"build {build_id} is faithful; no justification is needed")
+    if build["state"] in sariel.TERMINAL:
+        raise sariel.StateError(f"build {build_id} is {build['state']}")
+    reviewer, rationale = sariel.require_human_input(reviewer, rationale)
+    if reviewer.lower() in builder_identities(connection, build_id):
+        raise sariel.StateError(f"{reviewer} planned or ran the builder for this build; an "
+                                "independent person must justify primary inclusion")
+    with connection:
+        sariel.record_decision(connection, build_id, "justify_primary_inclusion", reviewer,
+                               rationale, {"fidelity": label,
+                                           "recipe_sha256": plan["recipe_sha256"]})
+    return {"build_id": build_id, "fidelity": label,
+            "scoreability": penemue.scoreability(connection, build_id, recipe)}
 
 
 def authorize_vulnerable_only(
