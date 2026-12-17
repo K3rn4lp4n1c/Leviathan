@@ -106,6 +106,31 @@ CREATE TABLE IF NOT EXISTS handoff_tombstones (
     tombstoned_at TEXT NOT NULL
 );
 
+-- The Collector's disclosure-age selection decision for each handoff it
+-- considered (see goetia.eligos). The selection date is the UTC date the
+-- decision was made, so a later build does not change eligibility. A
+-- handoff is published only when its decision is eligible. Append-only.
+CREATE TABLE IF NOT EXISTS selection_decisions (
+    selection_id TEXT NOT NULL PRIMARY KEY,
+    handoff_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    selection_date TEXT NOT NULL,
+    disclosed_at TEXT,
+    age_days INTEGER,
+    status TEXT NOT NULL CHECK (status IN (
+        'inside', 'outside', 'after_selection_date', 'unresolved_date'
+    )),
+    eligible INTEGER NOT NULL CHECK (eligible IN (0, 1)),
+    override_by TEXT,
+    override_reason TEXT,
+    decided_by TEXT NOT NULL,
+    decided_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS selection_decisions_handoff
+    ON selection_decisions (handoff_id, decided_at);
+
 -- Grigori (Builder). Every table except builds.state is append-only.
 CREATE TABLE IF NOT EXISTS builds (
     build_id TEXT NOT NULL PRIMARY KEY,
@@ -222,7 +247,11 @@ CREATE TABLE IF NOT EXISTS builder_sessions (
     session_id TEXT NOT NULL PRIMARY KEY,
     build_id TEXT NOT NULL REFERENCES builds (build_id),
     provider TEXT NOT NULL,
+    -- The model ID Grigori requested, where it came from ('config.json' or
+    -- '--model'), and every model ID the provider reported answering with.
     model TEXT NOT NULL,
+    model_source TEXT,
+    provider_models_json TEXT NOT NULL DEFAULT '[]',
     started_by TEXT NOT NULL,
     started_at TEXT NOT NULL,
     ended_at TEXT,
@@ -321,4 +350,8 @@ CREATE TRIGGER IF NOT EXISTS consistency_evidence_no_update BEFORE UPDATE ON con
 BEGIN SELECT RAISE(ABORT, 'consistency_evidence is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS consistency_evidence_no_delete BEFORE DELETE ON consistency_evidence
 BEGIN SELECT RAISE(ABORT, 'consistency_evidence is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS selection_decisions_no_update BEFORE UPDATE ON selection_decisions
+BEGIN SELECT RAISE(ABORT, 'selection_decisions is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS selection_decisions_no_delete BEFORE DELETE ON selection_decisions
+BEGIN SELECT RAISE(ABORT, 'selection_decisions is append-only'); END;
 COMMIT;

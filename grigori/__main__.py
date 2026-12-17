@@ -16,6 +16,7 @@ from typing import Any
 from grigori import araqiel, kokabiel, penemue, ramiel, sariel, semjaza, shamsiel
 from grigori.araqiel import RecipeError
 from grigori.azazel import DockerEngine, Engine, EngineError, SimulatedEngine
+from mephisto import wagner
 
 LIFECYCLE = ("start", "stop", "inspect", "snapshot", "reset")
 OUTPUT_KINDS = ("review_package", "evaluator_handoff", "attacker_handoff", "exception_report")
@@ -99,19 +100,21 @@ def _parser() -> argparse.ArgumentParser:
     agent = commands.add_parser(
         "agent", help="run the builder agent (MCP tools) on one build")
     agent.add_argument("build")
-    agent.add_argument("--model", help="model ID (default: GRIGORI_MODEL from .env)")
+    agent.add_argument("--model", help="model ID override for local testing "
+                                       "(default: grigori.model in config.json)")
     agent.add_argument("--max-steps", type=int, default=80)
     agent.add_argument("--max-cost", type=float, default=10.0,
                        help="stop after this many US dollars of model use")
     agent.add_argument("--allow-old", action="store_true",
-                       help="override the disclosure window for this build (needs --reason)")
+                       help="build a CVE the Collector did not select as inside the "
+                            "disclosure window (needs --reason)")
     agent.add_argument("--reason", help="written justification for --allow-old")
     agent.add_argument("--check-only", action="store_true",
                        help="record the eligibility check (and any override), then stop")
 
     commands.add_parser(
         "apply-window",
-        help="exclude open builds whose CVE was disclosed outside the window")
+        help="exclude open builds that the recorded selection decision makes ineligible")
 
     export = commands.add_parser("export", help="print the newest output of one kind")
     export.add_argument("build")
@@ -218,34 +221,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print(semjaza.lifecycle(connection, build["build_id"], arguments.role, command,
                                      engine, actor))
         elif command == "apply-window":
-            _print(ramiel.apply_window(connection, ramiel.settings()))
+            _print(ramiel.apply_window(connection))
         elif command == "agent":
             build = sariel.get_build(connection, arguments.build)
-            eligibility = ramiel.gate(connection, build["build_id"], ramiel.settings(), actor,
+            semjaza.require_current(connection, build, "start a builder session")
+            eligibility = ramiel.gate(connection, build["build_id"], actor,
                                       arguments.allow_old, arguments.reason)
             if arguments.check_only:
                 _print({"build_id": build["build_id"], "cve_id": build["cve_id"],
                         "eligibility": eligibility})
                 return 0
             env_file = shamsiel.read_env()
-            model = shamsiel.check_model(
-                arguments.model or shamsiel.setting("GRIGORI_MODEL", env_file) or "")
+            study = wagner.section("grigori")
+            source = "--model" if arguments.model else "config.json"
+            model = shamsiel.check_model(arguments.model or study.get("model") or "")
             key = shamsiel.setting("GRIGORI_API_KEY", env_file) or shamsiel.setting(
                 "OPENROUTER_API_KEY", env_file)
             if not key:
                 raise ValueError("set OPENROUTER_API_KEY (or GRIGORI_API_KEY) in .env")
-            base = shamsiel.setting("GRIGORI_API_BASE", env_file, shamsiel.DEFAULT_API_BASE)
+            base = study.get("api_base") or shamsiel.DEFAULT_API_BASE
             connection.close()
             result = shamsiel.run_session(
                 arguments.database, build["build_id"], actor, model,
                 shamsiel.openai_compatible_chat(base, key, model),
                 provider="openrouter" if "openrouter.ai" in base else base,
-                max_steps=arguments.max_steps, max_cost=arguments.max_cost)
+                max_steps=arguments.max_steps, max_cost=arguments.max_cost,
+                model_source=source)
             _print(result)
             return 0 if result["state"] == "ready_for_review" else 2
         elif command == "export":
             build = sariel.get_build(connection, arguments.build)
-            document = sariel.latest_output(connection, build["build_id"], arguments.kind)
+            document = semjaza.export_output(connection, build["build_id"], arguments.kind)
             if document is None:
                 print(f"No {arguments.kind} for {build['build_id']}", file=sys.stderr)
                 return 1

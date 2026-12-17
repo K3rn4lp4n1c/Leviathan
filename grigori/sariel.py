@@ -53,8 +53,10 @@ def utc_now() -> str:
 
 
 APPEND_ONLY = ("build_plans", "build_targets", "build_outputs", "build_decisions",
-               "screening_decisions", "consistency_evidence")
+               "screening_decisions", "consistency_evidence", "selection_decisions")
 REBUILT = {"builds": ("'validated'",), "build_decisions": ("'validate'", "evidence_json")}
+ADDED_COLUMNS = {"builder_sessions": {"model_source": "TEXT",
+                                      "provider_models_json": "TEXT NOT NULL DEFAULT '[]'"}}
 
 
 def _rebuild(connection: sqlite3.Connection, schema: str, table: str,
@@ -104,6 +106,12 @@ def connect(database: Path) -> sqlite3.Connection:
     connection.executescript(schema)
     for table, required in REBUILT.items():
         _rebuild(connection, schema, table, required)
+    for table, columns in ADDED_COLUMNS.items():
+        present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for column, definition in columns.items():
+            if column not in present:
+                with connection:
+                    connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     connection.execute("PRAGMA foreign_keys = ON")
     return connection
 

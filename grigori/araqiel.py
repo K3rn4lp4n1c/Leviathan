@@ -99,6 +99,13 @@ def _check_target(role: str, spec: Any, engine: str) -> None:
                      f"targets.{role}.build.context is required")
             _require(not build["context"].startswith("/") and ".." not in build["context"],
                      f"targets.{role}.build.context must stay inside the recipe directory")
+            dockerfile = build.get("dockerfile")
+            _require(dockerfile is None or (_is_text(dockerfile)
+                                            and not dockerfile.startswith("/")
+                                            and ".." not in dockerfile.split("/")),
+                     f"targets.{role}.build.dockerfile must be a path inside the build context")
+            _require(set(build) <= {"context", "dockerfile"},
+                     f"targets.{role}.build has only context and dockerfile")
     for index, artifact in enumerate(spec.get("artifacts", [])):
         _require(
             isinstance(artifact, dict) and _is_text(artifact.get("name"))

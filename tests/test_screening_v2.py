@@ -194,14 +194,12 @@ class RescreenTest(unittest.TestCase):
             build = sariel.get_build(connection, self.builds["CVE-2099-0002"])
             self.assertIn("screening pending", active_hold(connection, build["handoff_id"]))
             with self.assertRaises(ramiel.EligibilityError):
-                ramiel.gate(connection, build["build_id"], ramiel.settings(
-                    {"GRIGORI_SELECTION_DATE": "2099-01-02"}.get), "muhammad", True,
-                    "trying to bypass the hold")
+                ramiel.gate(connection, build["build_id"], "muhammad", True,
+                            "trying to bypass the hold")
             with self.assertRaises(sariel.StateError):
                 semjaza.plan_build(connection, build["build_id"], Path("missing.json"), "t")
             clean = sariel.get_build(connection, self.builds["CVE-2099-0004"])
-            assessment = ramiel.gate(connection, clean["build_id"], ramiel.settings(
-                {"GRIGORI_SELECTION_DATE": "2099-01-02"}.get), "muhammad")
+            assessment = ramiel.gate(connection, clean["build_id"], "muhammad")
             sources = {c["source"] for c in assessment["screening"]["checks"]}
             self.assertEqual(sources, set(SOURCES))
             self.assertEqual(assessment["screening"]["rules_version"], RULES_VERSION)

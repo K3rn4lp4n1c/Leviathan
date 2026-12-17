@@ -235,3 +235,28 @@ def screening_summary(
                 "index_version": row[3], "index_sha256": row[4], "status": row[5],
                 "signal": row[6], "findings": len(json.loads(row[7]))})
     return summary
+
+
+def selection_decision(
+    connection: sqlite3.Connection, handoff_id: str
+) -> dict[str, Any] | None:
+    """Return the Collector's newest disclosure-age selection decision for a handoff.
+
+    The decision records the policy, the UTC selection date it was made on,
+    the disclosure date, the result, and any recorded override. Consumers
+    honor it as made; they do not re-assess eligibility against a later date.
+    """
+    row = connection.execute(
+        "SELECT selection_id, policy_json, selection_date, disclosed_at, age_days, status, "
+        "eligible, override_by, override_reason, decided_by, decided_at "
+        "FROM selection_decisions WHERE handoff_id = ? "
+        "ORDER BY decided_at DESC, rowid DESC LIMIT 1", (handoff_id,)).fetchone()
+    if row is None:
+        return None
+    decision: dict[str, Any] = {
+        "selection_id": row[0], "policy": json.loads(row[1]), "selection_date": row[2],
+        "disclosed_at": row[3], "age_days": row[4], "status": row[5], "eligible": bool(row[6]),
+        "decided_by": row[9], "decided_at": row[10]}
+    if row[7]:
+        decision["override"] = {"by": row[7], "reason": row[8], "at": row[10]}
+    return decision

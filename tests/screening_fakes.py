@@ -4,6 +4,7 @@ from typing import Any
 from unittest import TestCase
 from unittest.mock import patch
 
+from goetia import eligos
 from goetia.orobas import Check, CheckFn, now
 
 SOURCES = ("exploitdb", "metasploit", "cisa_kev", "poc_in_github", "github_search",
@@ -34,8 +35,24 @@ class QuietSources:
         return {source: quiet(source) for source in SOURCES}
 
 
-def offline(test: TestCase) -> None:
-    """Make every default screening source quiet for the rest of a test."""
-    patcher = patch("goetia.amon.Sources", QuietSources)
-    patcher.start()
-    test.addCleanup(patcher.stop)
+def select_everything(date_published: Any, selection: Any, window_days: int) -> dict[str, Any]:
+    """Assess like the real rule but call every CVE inside the window."""
+    real = ASSESS(date_published, selection, window_days)
+    return {**real, "status": "inside", "inside": True}
+
+
+ASSESS = eligos.assess_disclosure
+
+
+def offline(test: TestCase, select_all: bool = True) -> None:
+    """Make every default screening source quiet for the rest of a test.
+
+    With ``select_all`` (the default), the disclosure-age selection policy
+    selects every CVE, for tests that are not about selection.
+    """
+    patchers = [patch("goetia.amon.Sources", QuietSources)]
+    if select_all:
+        patchers.append(patch("goetia.eligos.assess_disclosure", select_everything))
+    for patcher in patchers:
+        patcher.start()
+        test.addCleanup(patcher.stop)

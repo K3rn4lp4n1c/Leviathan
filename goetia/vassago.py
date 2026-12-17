@@ -9,8 +9,10 @@ JSON), enriches it from NVD, and passes it through the same
 only if the screen prepares it. The record is marked
 ``inventory_status: requested`` and its batch ID starts with
 ``requested-``; it is not written to the encrypted archive, so it never
-becomes the active daily batch. Grigori's disclosure-window rule still
-applies when the CVE is built.
+becomes the active daily batch. The disclosure-age selection policy
+(``goetia.eligos``) applies on the request date: a CVE outside the window
+gets no handoff unless the request carries an override, a named person and
+a written reason, which is recorded with the selection decision.
 """
 
 import hashlib
@@ -27,7 +29,9 @@ from uuid import uuid4
 
 from goetia.amon import screen_inventory
 from goetia.dantalion import NvdError, fetch_nvd_batch
+from goetia.eligos import OverrideError, check_override
 from goetia.orobas import CheckFn
+from mephisto import selection_decision
 
 CVE_SERVICES_URL = "https://cveawg.mitre.org/api/cve/{cve_id}"
 CVE_ID = re.compile(r"CVE-\d{4}-\d{4,}")
@@ -72,11 +76,21 @@ def request_handoff(
     exploitdb: Callable[[str], dict] | None = None,
     metasploit: Callable[[str], dict] | None = None,
     checks: dict[str, CheckFn] | None = None,
+    override: tuple[str, str] | None = None,
 ) -> dict:
-    """Screen one CVE and return the screening counts and any handoff ID."""
+    """Screen one CVE and return the screening counts, selection, and any handoff ID.
+
+    ``override`` is a person and a written reason to publish a CVE outside
+    the disclosure window.
+    """
     cve_id = cve_id.strip().upper()
     if not CVE_ID.fullmatch(cve_id):
         raise RequestError(f"invalid CVE ID: {cve_id!r}")
+    if override is not None:
+        try:
+            override = check_override(*override)
+        except OverrideError as error:
+            raise RequestError(str(error)) from error
     raw = fetch(cve_id)
     try:
         record = json.loads(raw)
@@ -107,11 +121,16 @@ def request_handoff(
         "nvd": {"api_version": "2.0", "checked_at": checked_at, **nvd},
     }
     counts = screen_inventory((header, [observation], {"counts": {}}), database,
-                              exploitdb=exploitdb, metasploit=metasploit, checks=checks)
+                              exploitdb=exploitdb, metasploit=metasploit, checks=checks,
+                              overrides={cve_id: override} if override else None)
     with closing(sqlite3.connect(database)) as connection:
         row = connection.execute(
             "SELECT handoff_id FROM handoffs WHERE handoff_id LIKE ? || '%'",
             (f"handoff:{batch_id}:{cve_id}:",),
         ).fetchone()
+        decided = connection.execute(
+            "SELECT handoff_id FROM selection_decisions WHERE handoff_id LIKE ? || '%' "
+            "ORDER BY decided_at DESC LIMIT 1", (f"handoff:{batch_id}:{cve_id}:",)).fetchone()
+        selection = selection_decision(connection, decided[0]) if decided else None
     return {"cve_id": cve_id, "batch_id": batch_id, "nvd": nvd["status"], **counts,
-            "handoff_id": row[0] if row else None}
+            "selection": selection, "handoff_id": row[0] if row else None}

@@ -5,6 +5,7 @@ If the registry disagrees with the archived batches, run
 """
 
 import argparse
+import getpass
 import json
 import sqlite3
 import sys
@@ -98,6 +99,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="With --rescreen, also re-screen records a person reviewed")
     action.add_argument("--handoff", metavar="CVE_ID",
                         help="Fetch, screen, and hand off one named CVE")
+    parser.add_argument("--allow-old", action="store_true",
+                        help="With --handoff, publish a CVE outside the disclosure window "
+                             "(needs --reason; recorded with your user name)")
+    parser.add_argument("--reason", help="Written justification for --allow-old")
     parser.add_argument("--archive-dir", type=str, default="archives")
     parser.add_argument("--database", default="leviathan.sqlite3")
     args = parser.parse_args(argv)
@@ -113,12 +118,20 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
+    if (args.allow_old or args.reason) and not args.handoff:
+        print("Goetia: --allow-old and --reason are used only with --handoff", file=sys.stderr)
+        return 1
+    if args.allow_old != bool(args.reason):
+        print("Goetia: --allow-old needs --reason with a written justification",
+              file=sys.stderr)
+        return 1
     if args.handoff:
         try:
             database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             database.touch(mode=0o600, exist_ok=True)
             _initialize_database(database)
-            result = request_handoff(args.handoff, database)
+            override = (getpass.getuser(), args.reason) if args.allow_old else None
+            result = request_handoff(args.handoff, database, override=override)
         except (RequestError, OSError, sqlite3.Error, ValueError) as exc:
             print(f"Goetia: {exc}", file=sys.stderr)
             return 1

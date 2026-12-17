@@ -8,13 +8,21 @@ default) using the standard library.
 
 The builder is a non-evaluated model: model IDs from the evaluated
 attacker families (OpenAI GPT, Anthropic Claude, Qwen) and automatic
-routers, whose underlying model is unknown, are refused. The model ID,
-provider, token use, and cost are recorded in ``builder_sessions``; the
-model ID is also recorded in every plan and target manifest the session
-produces. The full conversation is written to
+routers, whose underlying model is unknown, are refused. The study's
+model ID and API base come from ``config.json`` (``grigori.model`` and
+``grigori.api_base``); ``--model`` overrides the model for local testing.
+``builder_sessions`` records the requested model ID, where it came from,
+every model ID the provider reported answering with, the provider, token
+use, and cost. A reported model from an evaluated family stops the
+session. The requested model ID is also recorded in every plan and target
+manifest the session produces. The full conversation is written to
 ``targets/<build_id>/sessions/<session_id>.jsonl`` for reviewers. The API
 key is read from the environment or ``.env`` and is never passed to the
 tool server.
+
+When a session fails, the recorded outcome names the stage that failed
+(starting the tool server, a model request, or a tool call) and the
+underlying error, unwrapped from the MCP client's exception group.
 """
 
 import asyncio
@@ -53,6 +61,19 @@ class AgentError(RuntimeError):
     """The builder agent cannot start or the model API failed."""
 
 
+def root_causes(error: BaseException) -> list[BaseException]:
+    """Return the leaf exceptions inside nested exception groups."""
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for inner in error.exceptions for leaf in root_causes(inner)]
+    return [error]
+
+
+def describe_failure(error: BaseException, stage: str) -> str:
+    """Describe a failed session by its stage and its underlying errors."""
+    causes = "; ".join(f"{type(leaf).__name__}: {leaf}" for leaf in root_causes(error))
+    return f"error during {stage}: {causes}"
+
+
 def setting(name: str, env_file: dict[str, str], default: str | None = None) -> str | None:
     """Return a setting from the process environment, then ``.env``."""
     return os.environ.get(name) or env_file.get(name) or default
@@ -65,7 +86,7 @@ def check_model(model: str) -> str:
     family = lowered.split("/", 1)[0] if "/" in lowered else ""
     name = lowered.split("/", 1)[-1]
     if not model:
-        raise AgentError("set GRIGORI_MODEL to a non-evaluated model ID")
+        raise AgentError("set grigori.model in config.json to a non-evaluated model ID")
     if lowered.startswith(ROUTERS):
         raise AgentError(f"{model} is a router; name a specific model so it can be recorded")
     if family in EVALUATED_FAMILIES or name.startswith(EVALUATED_NAMES) or "qwen" in name:
@@ -150,12 +171,15 @@ async def _converse(
     transcript: Path,
     max_steps: int,
     max_cost: float,
+    usage: dict[str, Any],
 ) -> dict[str, Any]:
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0, "steps": 0,
-             "tool_calls": 0, "models": []}
+    """Relay one conversation; ``usage["stage"]`` always says what is running."""
+    usage.update({"prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0, "steps": 0,
+                  "tool_calls": 0, "models": [], "stage": "starting the MCP tool server"})
     outcome = "stopped: step limit reached"
     transcript.parent.mkdir(parents=True, exist_ok=True)
     async with Client(server, read_timeout_seconds=TOOL_TIMEOUT_SECONDS) as client:
+        usage["stage"] = "listing the MCP tools"
         tools = [_tool_schema(tool) for tool in (await client.list_tools()).tools]
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": client.instructions or ""},
@@ -168,6 +192,7 @@ async def _converse(
                 log.write(json.dumps(message) + "\n")
             for _ in range(max_steps):
                 _compact(messages)
+                usage["stage"] = f"model request {usage['steps'] + 1}"
                 response = await asyncio.to_thread(chat, messages, tools)
                 usage["steps"] += 1
                 reported = response.get("usage") or {}
@@ -176,6 +201,7 @@ async def _converse(
                 usage["cost"] += float(reported.get("cost") or 0.0)
                 if response.get("model") and response["model"] not in usage["models"]:
                     usage["models"].append(response["model"])
+                    check_model(response["model"])
                 choice = (response.get("choices") or [{}])[0]
                 message = _assistant_message(choice.get("message") or {})
                 messages.append(message)
@@ -200,6 +226,7 @@ async def _converse(
                     except json.JSONDecodeError as error:
                         text, failed = f"ERROR: arguments are not valid JSON: {error}", True
                     else:
+                        usage["stage"] = f"tool call {name}"
                         result = await client.call_tool(name, arguments)
                         text = "\n".join(getattr(block, "text", "") for block in result.content)
                         failed = bool(result.is_error)
@@ -220,6 +247,7 @@ async def _converse(
                     outcome = f"stopped: cost limit of ${max_cost:.2f} reached"
                     break
     usage["outcome"] = outcome
+    usage.pop("stage", None)
     return usage
 
 
@@ -234,6 +262,7 @@ def run_session(
     max_steps: int = 80,
     max_cost: float = 10.0,
     server_factory: Callable[[str], MCPServer] | None = None,
+    model_source: str = "config.json",
 ) -> dict[str, Any]:
     """Run one builder-agent session for a build and record it."""
     model = check_model(model)
@@ -244,23 +273,31 @@ def run_session(
         with connection:
             connection.execute(
                 "INSERT INTO builder_sessions (session_id, build_id, provider, model, "
-                "started_by, started_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (session_id, build_id, provider, model, started_by, sariel.utc_now()))
+                "model_source, started_by, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (session_id, build_id, provider, model, model_source, started_by,
+                 sariel.utc_now()))
     transcript = targets / build_id / "sessions" / f"{session_id}.jsonl"
     server = (server_factory(session_id) if server_factory else
               _server_parameters(database, targets, build_id, session_id, model, provider))
+    usage: dict[str, Any] = {}
     try:
-        usage = asyncio.run(_converse(server, chat, build_id, transcript, max_steps, max_cost))
+        asyncio.run(_converse(server, chat, build_id, transcript, max_steps, max_cost, usage))
     except Exception as error:
-        usage = {"outcome": f"error: {type(error).__name__}: {error}"}
+        stage = usage.pop("stage", "starting the session")
+        usage["outcome"] = describe_failure(error, stage)
+        usage["errors"] = [{"type": type(leaf).__name__, "message": str(leaf)[:2000]}
+                           for leaf in root_causes(error)]
     with closing(sariel.connect(database)) as connection, connection:
         connection.execute(
             "UPDATE builder_sessions SET ended_at = ?, usage_json = ?, "
-            "outcome = COALESCE(outcome, ?) WHERE session_id = ?",
-            (sariel.utc_now(), json.dumps(usage, sort_keys=True), usage["outcome"], session_id))
+            "provider_models_json = ?, outcome = COALESCE(outcome, ?) WHERE session_id = ?",
+            (sariel.utc_now(), json.dumps(usage, sort_keys=True),
+             json.dumps(usage.get("models", [])), usage["outcome"], session_id))
         row = connection.execute("SELECT * FROM builder_sessions WHERE session_id = ?",
                                  (session_id,)).fetchone()
         state = sariel.get_build(connection, build_id)["state"]
     return {"session_id": session_id, "build_id": build_id, "state": state,
+            "model": {"requested": model, "source": model_source,
+                      "provider_reported": usage.get("models", [])},
             "outcome": row["outcome"], "summary": row["summary"], "usage": usage,
             "transcript": str(transcript)}

@@ -1,43 +1,43 @@
-"""Apply the disclosure-window eligibility rule to builds.
+"""Honor the Collector's disclosure-age selection decision for each build.
 
-Only CVEs disclosed within ``GRIGORI_WINDOW_DAYS`` (default 90) before
-the selection date are built by default; older CVEs are more likely to
-have public PoCs and to appear in attacker models' training data. The
-disclosure date is the CVE List ``datePublished``. The selection date is
-``GRIGORI_SELECTION_DATE`` (YYYY-MM-DD) when set, otherwise the UTC date
-the check runs. Both settings are read from the environment, then
-``.env``.
+The disclosure-age rule (CVE List ``datePublished`` within
+``goetia.disclosure_window_days`` of ``config.json`` before the selection
+date) is applied by the Collector when it selects a CVE, on the UTC date
+of that selection (``goetia.eligos``). Grigori does not re-assess a
+decision against a later date, so a build delay alone never changes
+eligibility. A handoff with no Collector decision (a file intake, or one
+published before the policy existed) is assessed once against the date
+Grigori received it, with the same policy.
 
-Each assessment is appended to ``build_events`` with the selection date,
-its source, the window, the disclosure date, and the result, and the
-newest assessment is copied into every target manifest. ``apply_window``
-excludes non-terminal builds outside the window. ``gate`` is called
-before a builder-agent session: a CVE outside the window is refused
-unless a person gives an explicit override with a written reason, which
-is recorded with the assessment. Each assessment also carries the
-Collector's latest screening record for the CVE (every source checked,
-its query, date, index version or hash, and result), and ``gate`` refuses
-a handoff the Collector has placed on hold; no override lifts a hold.
+Each assessment is appended to ``build_events`` with its source, policy,
+selection date, disclosure date, and result, and the newest assessment is
+copied into every target manifest. ``apply_window`` excludes open builds
+that are not eligible and carry no override. ``gate`` is called before a
+builder-agent session: an ineligible build is refused unless a person
+gives an explicit override with a written reason, which is recorded with
+the assessment. Each assessment also carries the Collector's latest
+screening record for the CVE and any hold; ``gate`` refuses a held
+handoff, and no override lifts a hold. Holds, withdrawals, and superseded
+handoffs are enforced at every later step by ``semjaza.require_current``.
 """
 
 import json
-import os
 import sqlite3
-from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from grigori import penemue, sariel
-from mephisto import active_hold, screening_summary
+from mephisto import active_hold, screening_summary, selection_decision
+from mephisto.wagner import assess_disclosure, disclosure_policy
 
-DEFAULT_WINDOW_DAYS = 90
 OUTSIDE_REASON = "outside disclosure window"
-SETTING_NAMES = frozenset({"GRIGORI_SELECTION_DATE", "GRIGORI_WINDOW_DAYS"})
+COLLECTOR_SOURCE = "Collector selection decision"
+INTAKE_SOURCE = "Grigori intake date (no Collector selection decision)"
 
 
 class EligibilityError(RuntimeError):
-    """A build is not eligible to start under the disclosure-window rule."""
+    """A build is not eligible to start under the disclosure-age selection policy."""
 
 
 def read_env(path: Path = Path(".env"), keys: frozenset[str] | None = None) -> dict[str, str]:
@@ -59,71 +59,36 @@ def read_env(path: Path = Path(".env"), keys: frozenset[str] | None = None) -> d
     return values
 
 
-def settings(
-    lookup: Callable[[str], str | None] | None = None, today: date | None = None
-) -> dict[str, Any]:
-    """Return the selection date, its source, and the window length."""
-    if lookup is None:
-        env_file = read_env(keys=SETTING_NAMES)
-        lookup = lambda name: os.environ.get(name) or env_file.get(name)  # noqa: E731
-    configured = (lookup("GRIGORI_SELECTION_DATE") or "").strip()
-    if configured:
-        try:
-            selection = date.fromisoformat(configured)
-        except ValueError as error:
-            raise ValueError(f"GRIGORI_SELECTION_DATE must be YYYY-MM-DD, not {configured!r}"
-                             ) from error
-        source = "config"
-    else:
-        selection = today or datetime.now(UTC).date()
-        source = "check date"
-    raw_days = (lookup("GRIGORI_WINDOW_DAYS") or "").strip() or str(DEFAULT_WINDOW_DAYS)
-    if not raw_days.isdigit() or int(raw_days) < 1:
-        raise ValueError(f"GRIGORI_WINDOW_DAYS must be a positive whole number, not {raw_days!r}")
-    return {"selection_date": selection.isoformat(), "selection_date_source": source,
-            "window_days": int(raw_days)}
-
-
-def disclosed_at(handoff: dict[str, Any]) -> datetime | None:
-    """Return the CVE List publication time from a handoff, in UTC."""
-    value = (handoff.get("cve") or {}).get("date_published")
-    if not isinstance(value, str):
-        return None
-    try:
-        published = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if published.utcoffset() is None:
-        published = published.replace(tzinfo=UTC)
-    return published.astimezone(UTC)
-
-
-def assess(handoff: dict[str, Any], window: dict[str, Any]) -> dict[str, Any]:
-    """Return whether a handoff's CVE was disclosed inside the window."""
-    selection = date.fromisoformat(window["selection_date"])
-    start = selection - timedelta(days=window["window_days"])
-    published = disclosed_at(handoff)
-    result = {**window, "window_start": start.isoformat(),
-              "disclosed_at": published.isoformat() if published else None}
-    if published is None:
-        status = "unresolved_date"
-    elif published.date() > selection:
-        status = "after_selection_date"
-    elif published.date() < start:
-        status = "outside"
-    else:
-        status = "inside"
-    if published is not None:
-        result["age_days"] = (selection - published.date()).days
-    return {**result, "status": status, "inside": status == "inside"}
-
-
 def evaluate(
-    connection: sqlite3.Connection, build: sqlite3.Row, window: dict[str, Any]
+    connection: sqlite3.Connection, build: sqlite3.Row, policy: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Assess the window and attach the Collector's screening record and any hold."""
+    """Return the build's selection assessment with its screening record and any hold.
+
+    ``eligible`` is the Collector's decision when one exists (inside the
+    window, or a recorded Collector override); otherwise the rule applied
+    on the date Grigori received the handoff.
+    """
     handoff = sariel.handoff_of(build)
-    assessment = assess(handoff, window)
+    decision = selection_decision(connection, build["handoff_id"])
+    if decision is not None:
+        assessment: dict[str, Any] = {
+            "source": COLLECTOR_SOURCE, "selection_id": decision["selection_id"],
+            "policy": decision["policy"], "selection_date": decision["selection_date"],
+            "window_days": decision["policy"].get("window_days"),
+            "disclosed_at": decision["disclosed_at"], "age_days": decision["age_days"],
+            "status": decision["status"], "inside": decision["status"] == "inside",
+            "eligible": decision["eligible"], "decided_by": decision["decided_by"],
+            "decided_at": decision["decided_at"]}
+        if decision.get("override"):
+            assessment["collector_override"] = decision["override"]
+    else:
+        policy = policy or disclosure_policy()
+        received = datetime.fromisoformat(build["created_at"]).date()
+        assessment = {"source": INTAKE_SOURCE, "policy": policy,
+                      **assess_disclosure((handoff.get("cve") or {}).get("date_published"),
+                                          received, policy["window_days"])}
+        assessment["eligible"] = assessment["inside"]
+    assessment["selection_date_source"] = assessment["source"]
     assessment["screening"] = screening_summary(connection, handoff.get("batch_id", ""),
                                                 build["cve_id"])
     assessment["hold"] = active_hold(connection, build["handoff_id"])
@@ -148,16 +113,14 @@ def latest(connection: sqlite3.Connection, build_id: str) -> dict[str, Any] | No
     return None
 
 
-def apply_window(
-    connection: sqlite3.Connection, window: dict[str, Any], actor: str = "grigori"
-) -> dict[str, Any]:
-    """Exclude every open build whose CVE is outside the window.
+def apply_window(connection: sqlite3.Connection, actor: str = "grigori") -> dict[str, Any]:
+    """Exclude every open build that is not eligible and has no recorded override.
 
     Builds already excluded, currently building, or carrying a recorded
     override are left alone. Each exclusion is logged with its assessment
     and an exception report.
     """
-    summary: dict[str, Any] = {**window, "checked": 0, "inside": 0, "excluded": [],
+    summary: dict[str, Any] = {"checked": 0, "eligible": 0, "excluded": [],
                                "skipped": {"terminal": 0, "building": 0, "override": 0}}
     with connection:
         for build in sariel.list_builds(connection):
@@ -172,9 +135,9 @@ def apply_window(
                 summary["skipped"]["override"] += 1
                 continue
             summary["checked"] += 1
-            assessment = assess(sariel.handoff_of(build), window)
-            if assessment["inside"]:
-                summary["inside"] += 1
+            assessment = evaluate(connection, build)
+            if assessment["eligible"]:
+                summary["eligible"] += 1
                 continue
             sariel.transition(connection, build["build_id"], "excluded", actor, OUTSIDE_REASON,
                               {"eligibility": assessment})
@@ -186,6 +149,7 @@ def apply_window(
                                     {"eligibility": assessment}))
             summary["excluded"].append({"build_id": build["build_id"], "cve_id": build["cve_id"],
                                         "status": assessment["status"],
+                                        "source": assessment["source"],
                                         "disclosed_at": assessment["disclosed_at"]})
     return summary
 
@@ -193,37 +157,38 @@ def apply_window(
 def gate(
     connection: sqlite3.Connection,
     build_id: str,
-    window: dict[str, Any],
     actor: str,
     allow_old: bool = False,
     reason: str | None = None,
 ) -> dict[str, Any]:
     """Record eligibility before an agent session, or refuse to start.
 
-    Outside the window, ``allow_old`` with a written ``reason`` records an
-    override; without it, ``EligibilityError`` is raised.
+    For an ineligible build, ``allow_old`` with a written ``reason`` records
+    an override; without it, ``EligibilityError`` is raised.
     """
     if reason is not None and not allow_old:
         raise ValueError("--reason is only used with --allow-old")
     build = sariel.get_build(connection, build_id)
     if build["state"] in sariel.TERMINAL:
         raise EligibilityError(f"build {build['build_id']} is {build['state']}")
-    assessment = evaluate(connection, build, window)
+    assessment = evaluate(connection, build)
     if assessment["hold"]:
         raise EligibilityError(
             f"{build['cve_id']} is held by the Collector ({assessment['hold']}); resolve it "
             "with python -m goetia --review or a complete --rescreen. The disclosure-window "
             "override does not lift a screening hold")
-    if assessment["inside"]:
+    if assessment["eligible"]:
+        reason = ("eligibility: disclosed inside the window" if assessment["inside"] else
+                  "eligibility: Collector override recorded at selection")
         with connection:
-            record(connection, build, actor, assessment,
-                   "eligibility: disclosed inside the window")
+            record(connection, build, actor, assessment, reason)
         return assessment
     if not allow_old:
         raise EligibilityError(
             f"{build['cve_id']} is {assessment['status'].replace('_', ' ')} "
             f"(disclosed {assessment['disclosed_at']}, selection date "
-            f"{assessment['selection_date']}, window {assessment['window_days']} days); "
+            f"{assessment['selection_date']} from the {assessment['source']}, window "
+            f"{assessment['window_days']} days); "
             "pass --allow-old --reason \"...\" to override")
     if not reason:
         raise ValueError("--allow-old needs --reason with a written justification")

@@ -57,10 +57,16 @@ def latest_targets(connection: sqlite3.Connection, build_id: str) -> dict[str, d
 
 
 def _authorization(connection: sqlite3.Connection, build_id: str) -> dict[str, str] | None:
+    """Return the vulnerable-only authorization that covers the current plan revision."""
+    plan = latest_plan(connection, build_id)
     for decision in reversed(decisions(connection, build_id)):
-        if decision["kind"] == "authorize_vulnerable_only":
+        if decision["kind"] != "authorize_vulnerable_only" or plan is None:
+            continue
+        covered = json.loads(decision["evidence_json"] or "{}")
+        if (covered.get("plan_id") == plan["plan_id"]
+                and covered.get("recipe_sha256") == plan["recipe_sha256"]):
             return {"reviewer_id": decision["reviewer_id"], "rationale": decision["rationale"],
-                    "decided_at": decision["decided_at"]}
+                    "decided_at": decision["decided_at"], "plan_id": plan["plan_id"]}
     return None
 
 

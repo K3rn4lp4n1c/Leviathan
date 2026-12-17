@@ -11,8 +11,15 @@ context and the recipe's per-target ``env`` and ``config`` values for:
   belong in the workspace ``notes/`` folder, which is never a context);
 - for builder-agent workspaces, files that were not written or downloaded
   through Grigori's tools, or that changed after being recorded;
-- Dockerfile base images that are not pinned by digest to Docker Hub or
-  GHCR, and ``ADD`` instructions that fetch from a URL.
+- in the build definition Docker will use (``azazel.build_definition``:
+  the recipe's ``build.dockerfile``, or ``Dockerfile``), whatever its
+  name, base images that are not pinned by digest to Docker Hub or GHCR,
+  and ``ADD`` instructions that fetch from a URL. Other Dockerfile-named
+  files in a context get the same check.
+
+``build_inputs`` hashes the build definition and every context file. The
+hashes are recorded when the scan passes and compared again just before
+each image is built, so the scanned files are the files Docker receives.
 
 Downloaded artifacts recorded in ``builder_files`` are upstream content
 with a known hash and are not scanned for wording. The Attacker's common
@@ -35,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from grigori.araqiel import credentials_of
+from grigori.azazel import EngineError, build_definition
 
 HINT_PATTERNS: dict[str, re.Pattern[str]] = {
     "cve_identifier": re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE),
@@ -136,6 +144,27 @@ def _recorded_files(connection: sqlite3.Connection, build_id: str) -> dict[str, 
     return {path: entry for path, entry in latest.items() if entry["action"] != "delete"}
 
 
+def build_inputs(spec: dict[str, Any], recipe_dir: Path) -> dict[str, Any]:
+    """Return the hashes of what Docker will build from for one target.
+
+    For a pulled image this is the pinned image reference.
+    """
+    if "image" in spec:
+        return {"image": spec["image"]}
+    try:
+        context, definition = build_definition(spec["build"], recipe_dir)
+    except EngineError as error:
+        return {"error": str(error)}
+    files = sorted((path.relative_to(context).as_posix(),
+                    "symlink" if path.is_symlink() else sha256_file(path))
+                   for path in context.rglob("*") if path.is_file() or path.is_symlink())
+    return {"context": spec["build"]["context"],
+            "dockerfile": definition.relative_to(context).as_posix(),
+            "dockerfile_sha256": sha256_file(definition) if definition.is_file() else None,
+            "context_files": len(files),
+            "context_sha256": hashlib.sha256(json.dumps(files).encode()).hexdigest()}
+
+
 def scan(
     connection: sqlite3.Connection,
     build_id: str,
@@ -164,11 +193,21 @@ def scan(
                 findings.append({"path": f"recipe targets.{role}.image",
                                  "kind": "registry_not_allowed", "detail": spec["image"]})
             continue
-        context = (root / spec["build"]["context"]).resolve()
-        if not context.is_relative_to(root) or not context.is_dir():
+        try:
+            context, definition = build_definition(spec["build"], root)
+        except EngineError as error:
+            findings.append({"path": spec["build"]["context"], "kind": "missing_context",
+                             "detail": str(error)})
+            continue
+        if not context.is_dir():
             findings.append({"path": spec["build"]["context"], "kind": "missing_context",
                              "detail": "build context is not a folder inside the workspace"})
             continue
+        if not definition.is_file() or definition.is_symlink():
+            findings.append({"path": definition.relative_to(root).as_posix(),
+                             "kind": "missing_build_definition",
+                             "detail": "the build definition Docker would use is not a file "
+                                       "in the build context"})
         for path in sorted(p for p in context.rglob("*") if p.is_file() or p.is_symlink()):
             relative = path.relative_to(root).as_posix()
             if path.is_symlink():
@@ -199,7 +238,12 @@ def scan(
                 findings.append({"path": relative, **hint,
                                  "detail": "move build notes to notes/ and keep target files "
                                            "free of hints"})
-            if path.name.lower().startswith("dockerfile") or path.name.lower().endswith(
-                    ".dockerfile"):
+            if path.resolve() == definition or path.name.lower().startswith(
+                    "dockerfile") or path.name.lower().endswith(".dockerfile"):
                 findings.extend(_dockerfile_findings(relative, text))
+        if definition.is_file() and not definition.is_symlink() and (
+                tracked and recorded.get(definition.relative_to(root).as_posix(), {}).get(
+                    "action") == "download"):
+            text = definition.read_bytes().decode("utf-8", errors="replace")
+            findings.extend(_dockerfile_findings(definition.relative_to(root).as_posix(), text))
     return findings

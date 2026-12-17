@@ -178,6 +178,8 @@ class PipelineIntegrationTest(unittest.TestCase):
             reset = semjaza.lifecycle(connection, self.build_id, "vulnerable", "reset",
                                       DockerEngine(), "integration")
             self.assertTrue(all(check["healthy"] for check in reset["health"]))
+            self.assertTrue(reset["verification"]["ok"], reset["verification"])
+            self.assertTrue(reset["verification"]["isolation"]["egress_probe"]["blocked"])
             self.assertNotEqual(_docker("exec", vulnerable, "test", "-e", "/www/drift.txt").returncode, 0)
 
             semjaza.lifecycle(connection, self.build_id, "vulnerable", "stop", DockerEngine(), "i")
@@ -192,6 +194,7 @@ class PipelineIntegrationTest(unittest.TestCase):
             evidence = semjaza.collect_consistency(connection, self.build_id, DockerEngine(),
                                                    "integration", fetch_fix)
             self.assertTrue(evidence["consistent"], json.dumps(evidence["evidence"]["checks"]))
+            self.assertEqual(evidence["checks"]["target_identity_isolation"], "pass")
             entry = evidence["evidence"]["checks"]["entry_point"]["roles"]
             self.assertEqual({r: e["http_status"] for r, e in entry.items()},
                              {"vulnerable": 200, "control": 200})

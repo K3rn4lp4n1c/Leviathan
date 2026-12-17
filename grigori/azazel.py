@@ -21,7 +21,9 @@ target as not isolated, which fails the build.
 Docker images are built with ``--network none``: base images are pulled
 by digest, but ``RUN`` steps cannot reach any network, so every file in a
 target arrives through the build context, where Grigori records where it
-came from.
+came from. The build definition is always passed explicitly (``-f``): the
+recipe's ``build.dockerfile``, or ``Dockerfile`` in the context when it is
+omitted (``build_definition``). The content scan checks that same file.
 """
 
 import json
@@ -72,6 +74,25 @@ def _run(command: list[str]) -> str:
             f"({completed.returncode}): {completed.stderr.strip()[-2000:]}"
         )
     return completed.stdout
+
+
+DEFAULT_DOCKERFILE = "Dockerfile"
+
+
+def build_definition(build: dict[str, Any], recipe_dir: Path) -> tuple[Path, Path]:
+    """Return the resolved build context and the build definition Docker will use.
+
+    Both must stay inside the recipe directory, and the definition inside
+    the context.
+    """
+    root = recipe_dir.resolve()
+    context = (root / build["context"]).resolve()
+    if not context.is_relative_to(root):
+        raise EngineError("build context escapes the recipe directory")
+    definition = (context / (build.get("dockerfile") or DEFAULT_DOCKERFILE)).resolve()
+    if not definition.is_relative_to(context):
+        raise EngineError("build.dockerfile escapes the build context")
+    return context, definition
 
 
 PROBE_IMAGE = ("busybox@sha256:"
@@ -158,15 +179,12 @@ class DockerEngine:
             return {"image": spec["image"], "image_id": self._image_id(spec["image"]),
                     "method": "pull"}
         build = spec["build"]
-        context = (recipe_dir / build["context"]).resolve()
-        if not context.is_relative_to(recipe_dir.resolve()):
-            raise EngineError("build context escapes the recipe directory")
-        arguments = ["build", "--pull", "--network", "none", "-t", tag]
-        if build.get("dockerfile"):
-            arguments += ["-f", str(context / build["dockerfile"])]
-        self._docker(*arguments, str(context))
+        context, definition = build_definition(build, recipe_dir)
+        self._docker("build", "--pull", "--network", "none", "-t", tag,
+                     "-f", str(definition), str(context))
         return {"image": tag, "image_id": self._image_id(tag), "method": "build",
-                "context": build["context"]}
+                "context": build["context"],
+                "dockerfile": definition.relative_to(context).as_posix()}
 
     def start(self, instance: str, network: str, image: str, spec: dict[str, Any],
               labels: dict[str, str]) -> None:
@@ -265,8 +283,11 @@ class DockerEngine:
 
     def inspect(self, instance: str) -> dict[str, Any]:
         data = json.loads(self._docker("inspect", instance))[0]
+        labels = (data.get("Config") or {}).get("Labels") or {}
         return {"state": data.get("State", {}).get("Status"), "image": data.get("Image"),
-                "networks": sorted(data.get("NetworkSettings", {}).get("Networks", {}))}
+                "networks": sorted(data.get("NetworkSettings", {}).get("Networks", {})),
+                "labels": {key: value for key, value in labels.items()
+                           if key.startswith("leviathan.")}}
 
     def run_in(self, instance: str, command: list[str]) -> str:
         """Run a read-only command inside a target and return its output."""
@@ -305,9 +326,12 @@ class SimulatedEngine:
     name = "simulated"
     simulated = True
 
+    # Like a container daemon, what each instance runs outlives one engine object.
+    _state: dict[str, str] = {}
+    _running: dict[str, dict[str, Any]] = {}
+
     def __init__(self, fail_health: frozenset[str] = frozenset()) -> None:
         self._fail_health = fail_health
-        self._state: dict[str, str] = {}
         self.log: list[list[str]] = []
 
     def create_network(self, network: str, labels: dict[str, str]) -> dict[str, Any]:
@@ -322,6 +346,7 @@ class SimulatedEngine:
               labels: dict[str, str]) -> None:
         self.log.append(["simulate", "start", instance, image])
         self._state[instance] = "running"
+        self._running[instance] = {"image": image, "networks": [network], "labels": dict(labels)}
 
     def health(self, instance: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return [{"service": s["name"], "check": s["health"]["type"],
@@ -341,6 +366,8 @@ class SimulatedEngine:
               labels: dict[str, str]) -> None:
         self.log.append(["simulate", "reset", instance, snapshot])
         self._state[instance] = "running"
+        self._running[instance] = {"image": snapshot, "networks": [network],
+                                   "labels": dict(labels)}
 
     def stop(self, instance: str) -> None:
         self.log.append(["simulate", "stop", instance])
@@ -351,8 +378,10 @@ class SimulatedEngine:
         self._state[instance] = "running"
 
     def inspect(self, instance: str) -> dict[str, Any]:
-        return {"state": self._state.get(instance, "unknown"), "image": None,
-                "networks": [], "simulated": True}
+        running = self._running.get(instance, {})
+        return {"state": self._state.get(instance, "unknown"), "image": running.get("image"),
+                "networks": running.get("networks", []), "labels": running.get("labels", {}),
+                "simulated": True}
 
     def logs(self, instance: str, tail: int) -> str:
         return f"simulated: no logs for {instance}"

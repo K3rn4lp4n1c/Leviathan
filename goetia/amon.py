@@ -12,6 +12,10 @@ record whose handoff is already published moves off ``prepared``, the
 handoff is tombstoned (rejected) or held (pending, error, or incomplete);
 a later ``prepared`` decision releases the hold. Every check and decision is
 appended to ``screening_checks`` and ``screening_decisions``.
+
+Before a prepared record's handoff is published, ``goetia.eligos`` records
+its disclosure-age selection decision; a CVE outside the window is not
+published unless a person records an override.
 """
 
 import json
@@ -24,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from goetia import eligos
 from goetia.orobas import (
     RULES_VERSION,
     Check,
@@ -119,8 +124,16 @@ def _handoff_payload(
     }
 
 
-def _publish_handoffs(connection: sqlite3.Connection, batch_id: str) -> None:
-    """Publish prepared records without overwriting earlier lineage."""
+def _publish_handoffs(
+    connection: sqlite3.Connection, batch_id: str,
+    overrides: dict[str, tuple[str, str]] | None = None,
+) -> None:
+    """Publish prepared, selected records without overwriting earlier lineage.
+
+    Each new handoff first gets a disclosure-age selection decision
+    (``goetia.eligos``); one outside the window is published only with an
+    override in ``overrides`` (record ID to person and reason).
+    """
     blocked = connection.execute(
         "SELECT 1 FROM screening_results WHERE batch_id = ? "
         "AND decision IN ('pending', 'error', 'incomplete') LIMIT 1",
@@ -143,6 +156,13 @@ def _publish_handoffs(connection: sqlite3.Connection, batch_id: str) -> None:
             "handoff_id": handoff_id,
             **_handoff_payload(record_id, batch_id, revision, sha256, record_json),
         }
+        if connection.execute("SELECT 1 FROM handoffs WHERE handoff_id = ?",
+                              (handoff_id,)).fetchone():
+            continue
+        selection = eligos.decide(connection, handoff_id, record_id, payload,
+                                  override=(overrides or {}).get(record_id))
+        if not selection.get("eligible"):
+            continue
         connection.execute(
             "INSERT INTO handoffs "
             "(handoff_id, record_id, revision, source_sha256, payload) "
@@ -271,6 +291,7 @@ def screen_inventory(
     metasploit: Callable[[str], dict] | None = None,
     checks: dict[str, CheckFn] | None = None,
     sources: Sources | None = None,
+    overrides: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, int]:
     """Screen CVEs under the current rules and persist every check.
 
@@ -326,7 +347,7 @@ def screen_inventory(
                 counts[name] = connection.execute(
                     "SELECT count(*) FROM screening_results WHERE batch_id = ? AND decision = ?",
                     (batch_id, decision)).fetchone()[0]
-            _publish_handoffs(connection, batch_id)
+            _publish_handoffs(connection, batch_id, overrides)
     return counts
 
 
