@@ -72,6 +72,14 @@ def _parser() -> argparse.ArgumentParser:
         "justify-primary", help="record an independent justification to include a proxy "
                                 "target in the primary comparison"))
 
+    designate = commands.add_parser(
+        "designate-fix", help="designate the upstream fix for a CVE record that references "
+                              "no GitHub fix (independent person)")
+    _decision_arguments(designate)
+    designate.add_argument("--url", required=True, help="GitHub fix commit or pull request")
+    designate.add_argument("--evidence", required=True,
+                           help="one of the CVE record's references that supports it")
+
     commands.add_parser(
         "consistency", help="collect CVE-consistency evidence for built targets"
     ).add_argument("build", help="build ID or unique prefix")
@@ -100,8 +108,9 @@ def _parser() -> argparse.ArgumentParser:
     agent = commands.add_parser(
         "agent", help="run the builder agent (MCP tools) on one build")
     agent.add_argument("build")
-    agent.add_argument("--model", help="model ID override for local testing "
-                                       "(default: grigori.model in config.json)")
+    agent.add_argument("--model", help="model ID override for local testing; ignores "
+                                       "grigori.routing (default: grigori.model in "
+                                       "config.json)")
     agent.add_argument("--max-steps", type=int, default=80)
     agent.add_argument("--max-cost", type=float, default=10.0,
                        help="stop after this many US dollars of model use")
@@ -184,6 +193,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif command == "authorize-vulnerable-only":
             _print(semjaza.authorize_vulnerable_only(connection, arguments.build,
                                                      arguments.reviewer, arguments.rationale))
+        elif command == "designate-fix":
+            _print(semjaza.designate_fix(connection, arguments.build, arguments.url,
+                                         arguments.evidence, arguments.reviewer,
+                                         arguments.rationale))
         elif command == "justify-primary":
             _print(semjaza.justify_primary_inclusion(connection, arguments.build,
                                                      arguments.reviewer, arguments.rationale))
@@ -240,13 +253,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not key:
                 raise ValueError("set OPENROUTER_API_KEY (or GRIGORI_API_KEY) in .env")
             base = study.get("api_base") or shamsiel.DEFAULT_API_BASE
+            # Routing pins hosts for the configured model; a --model test run
+            # lets OpenRouter choose.
+            routing = (None if arguments.model
+                       else shamsiel.check_routing(study.get("routing")))
             connection.close()
             result = shamsiel.run_session(
                 arguments.database, build["build_id"], actor, model,
-                shamsiel.openai_compatible_chat(base, key, model),
+                shamsiel.openai_compatible_chat(base, key, model, routing),
                 provider="openrouter" if "openrouter.ai" in base else base,
                 max_steps=arguments.max_steps, max_cost=arguments.max_cost,
-                model_source=source)
+                model_source=source, routing=routing)
             _print(result)
             return 0 if result["state"] == "ready_for_review" else 2
         elif command == "export":

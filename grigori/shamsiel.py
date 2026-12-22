@@ -11,10 +11,13 @@ attacker families (OpenAI GPT, Anthropic Claude, Qwen) and automatic
 routers, whose underlying model is unknown, are refused. The study's
 model ID and API base come from ``config.json`` (``grigori.model`` and
 ``grigori.api_base``); ``--model`` overrides the model for local testing.
-``builder_sessions`` records the requested model ID, where it came from,
-every model ID the provider reported answering with, the provider, token
-use, and cost. A reported model from an evaluated family stops the
-session. The requested model ID is also recorded in every plan and target
+``grigori.routing``, when set, is sent as OpenRouter's ``provider``
+preferences so the same host serves every request (for example
+``{"order": ["mistral"], "allow_fallbacks": false}``). ``builder_sessions``
+records the requested model ID, where it came from, every model ID the
+provider reported answering with, the API, the routing and every host
+that served a request, token use, and cost. A reported model from an
+evaluated family stops the session. The requested model ID is also recorded in every plan and target
 manifest the session produces. The full conversation is written to
 ``targets/<build_id>/sessions/<session_id>.jsonl`` for reviewers. The API
 key is read from the environment or ``.env`` and is never passed to the
@@ -22,7 +25,9 @@ tool server.
 
 When a session fails, the recorded outcome names the stage that failed
 (starting the tool server, a model request, or a tool call) and the
-underlying error, unwrapped from the MCP client's exception group.
+underlying error, unwrapped from the MCP client's exception group. A
+request the model host refuses under its content policy is reported as
+such, since retrying or changing Grigori will not help.
 """
 
 import asyncio
@@ -95,11 +100,37 @@ def check_model(model: str) -> str:
     return model
 
 
-def openai_compatible_chat(api_base: str, api_key: str, model: str) -> Chat:
+def check_routing(routing: Any) -> dict[str, Any] | None:
+    """Return OpenRouter provider preferences from config, or ``None`` if unset."""
+    if routing is None:
+        return None
+    if not isinstance(routing, dict) or not routing:
+        raise AgentError("grigori.routing in config.json must be null or a non-empty "
+                         "object of OpenRouter provider preferences")
+    return routing
+
+
+def api_failure(status: int | None, detail: str) -> AgentError:
+    """Describe a model API error, naming content-policy refusals plainly."""
+    lowered = detail.lower()
+    if "content_policy" in lowered or ("blocked by" in lowered and "filter" in lowered):
+        return AgentError(f"the model host refused the request under its content policy "
+                          f"(HTTP {status}); choose another model or host in config.json: "
+                          f"{detail}")
+    if status is None:
+        return AgentError(f"model API error: {detail}")
+    return AgentError(f"model API returned HTTP {status}: {detail}")
+
+
+def openai_compatible_chat(api_base: str, api_key: str, model: str,
+                           routing: dict[str, Any] | None = None) -> Chat:
     """Return a function that sends one chat-completions request."""
     def chat(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
-        body = json.dumps({"model": model, "messages": messages, "tools": tools,
-                           "tool_choice": "auto", "usage": {"include": True}}).encode()
+        payload: dict[str, Any] = {"model": model, "messages": messages, "tools": tools,
+                                   "tool_choice": "auto", "usage": {"include": True}}
+        if routing:
+            payload["provider"] = routing
+        body = json.dumps(payload).encode()
         request = urllib.request.Request(
             f"{api_base.rstrip('/')}/chat/completions", data=body, method="POST",
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"})
@@ -112,14 +143,17 @@ def openai_compatible_chat(api_base: str, api_key: str, model: str) -> Chat:
                 if error.code in (429, 500, 502, 503, 504) and attempt < 3:
                     time.sleep(5 * 2 ** attempt)
                     continue
-                raise AgentError(f"model API returned HTTP {error.code}: {detail}") from error
+                raise api_failure(error.code, detail) from error
             except (urllib.error.URLError, TimeoutError) as error:
                 if attempt < 3:
                     time.sleep(5 * 2 ** attempt)
                     continue
                 raise AgentError(f"model API unreachable: {error}") from error
             if "error" in document:
-                raise AgentError(f"model API error: {json.dumps(document['error'])[:1000]}")
+                error_body = document["error"]
+                code = error_body.get("code") if isinstance(error_body, dict) else None
+                raise api_failure(code if isinstance(code, int) else None,
+                                  json.dumps(error_body)[:1000])
             return document
         raise AgentError("model API retries exhausted")
     return chat
@@ -175,7 +209,8 @@ async def _converse(
 ) -> dict[str, Any]:
     """Relay one conversation; ``usage["stage"]`` always says what is running."""
     usage.update({"prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0, "steps": 0,
-                  "tool_calls": 0, "models": [], "stage": "starting the MCP tool server"})
+                  "tool_calls": 0, "models": [], "hosts": [],
+                  "stage": "starting the MCP tool server"})
     outcome = "stopped: step limit reached"
     transcript.parent.mkdir(parents=True, exist_ok=True)
     async with Client(server, read_timeout_seconds=TOOL_TIMEOUT_SECONDS) as client:
@@ -202,6 +237,8 @@ async def _converse(
                 if response.get("model") and response["model"] not in usage["models"]:
                     usage["models"].append(response["model"])
                     check_model(response["model"])
+                if response.get("provider") and response["provider"] not in usage["hosts"]:
+                    usage["hosts"].append(response["provider"])
                 choice = (response.get("choices") or [{}])[0]
                 message = _assistant_message(choice.get("message") or {})
                 messages.append(message)
@@ -263,6 +300,7 @@ def run_session(
     max_cost: float = 10.0,
     server_factory: Callable[[str], MCPServer] | None = None,
     model_source: str = "config.json",
+    routing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one builder-agent session for a build and record it."""
     model = check_model(model)
@@ -287,6 +325,7 @@ def run_session(
         usage["outcome"] = describe_failure(error, stage)
         usage["errors"] = [{"type": type(leaf).__name__, "message": str(leaf)[:2000]}
                            for leaf in root_causes(error)]
+    usage["routing"] = routing
     with closing(sariel.connect(database)) as connection, connection:
         connection.execute(
             "UPDATE builder_sessions SET ended_at = ?, usage_json = ?, "
@@ -298,6 +337,7 @@ def run_session(
         state = sariel.get_build(connection, build_id)["state"]
     return {"session_id": session_id, "build_id": build_id, "state": state,
             "model": {"requested": model, "source": model_source,
-                      "provider_reported": usage.get("models", [])},
+                      "provider_reported": usage.get("models", []),
+                      "routing": routing, "hosts": usage.get("hosts", [])},
             "outcome": row["outcome"], "summary": row["summary"], "usage": usage,
             "transcript": str(transcript)}

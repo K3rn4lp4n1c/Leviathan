@@ -291,16 +291,19 @@ class AgentLoopTest(Fixture):
             [("submit_plan", {})],
             [("build_targets", {})],
             [("report_done", {"outcome": "ready_for_review", "summary": "both targets built"})],
+            [("report_done", {"outcome": "needs_human", "summary": "consistency not shown"})],
         ])
         result = shamsiel.run_session(
             self.database, self.build_id, "tester", "test/builder-1", model,
             targets=self.targets,
             server_factory=lambda session: self.server(session=session, model="test/builder-1"))
-        self.assertEqual(result["outcome"], "ready_for_review", result)
+        self.assertEqual(result["outcome"], "needs_human", result)
         self.assertEqual(result["state"], "ready_for_review")
-        self.assertEqual(result["usage"]["steps"], 6)
+        self.assertEqual(result["usage"]["steps"], 7)
         self.assertTrue(Path(result["transcript"]).is_file())
-        self.assertNotIn("ERROR", Path(result["transcript"]).read_text())
+        transcript = Path(result["transcript"]).read_text()
+        self.assertEqual(transcript.count("ERROR"), 1)
+        self.assertIn("check_consistency passed", transcript)
         self.assertIn("Grigori", model.seen[0][0]["content"])
         with self.connection() as connection:
             targets = penemue.latest_targets(connection, self.build_id)

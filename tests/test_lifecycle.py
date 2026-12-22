@@ -350,12 +350,55 @@ class SessionTest(unittest.TestCase):
 
         result = self.session(answers, model_source="--model", max_steps=1)
         self.assertEqual(result["model"], {"requested": "test/builder-1", "source": "--model",
-                                           "provider_reported": ["test/builder-1-20991201"]})
+                                           "provider_reported": ["test/builder-1-20991201"],
+                                           "routing": None, "hosts": []})
         with sariel.connect(self.database) as connection:
             row = connection.execute("SELECT model, model_source, provider_models_json "
                                      "FROM builder_sessions").fetchone()
         self.assertEqual((row["model"], row["model_source"], json.loads(row[2])),
                          ("test/builder-1", "--model", ["test/builder-1-20991201"]))
+
+    def test_routing_and_serving_hosts_are_recorded(self) -> None:
+        def answers(messages: list, tools: list) -> dict[str, Any]:
+            return {"model": "test/builder-1", "provider": "HostA",
+                    "choices": [{"message": {"role": "assistant", "content": "done"}}]}
+
+        routing = {"order": ["host-a"], "allow_fallbacks": False}
+        result = self.session(answers, routing=routing, max_steps=1)
+        self.assertEqual((result["model"]["routing"], result["model"]["hosts"]),
+                         (routing, ["HostA"]))
+        with sariel.connect(self.database) as connection:
+            usage = json.loads(connection.execute(
+                "SELECT usage_json FROM builder_sessions").fetchone()[0])
+        self.assertEqual((usage["routing"], usage["hosts"]), (routing, ["HostA"]))
+
+    def test_content_policy_refusal_is_named(self) -> None:
+        refusal = {"error": {"message": "Input blocked: This request was blocked by Gemini's "
+                                        "filters.", "code": 403,
+                             "metadata": {"error_type": "content_policy_violation"}}}
+
+        class Response(io.BytesIO):
+            def __enter__(self) -> "Response":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+        sent: list[dict[str, Any]] = []
+
+        def urlopen(request: Any, timeout: float) -> Response:
+            sent.append(json.loads(request.data))
+            return Response(json.dumps(refusal).encode())
+
+        routing = {"order": ["host-a"], "allow_fallbacks": False}
+        chat = shamsiel.openai_compatible_chat("https://x.test/v1", "k", "test/builder-1",
+                                               routing)
+        with patch.object(shamsiel.urllib.request, "urlopen", urlopen):
+            result = self.session(chat)
+        self.assertIn("refused the request under its content policy (HTTP 403)",
+                      result["outcome"])
+        self.assertEqual(sent[0]["provider"], routing)
+        self.assertEqual(len(sent), 1, "a refusal is not retried")
 
     def test_an_evaluated_model_reported_by_the_provider_stops_the_session(self) -> None:
         def rerouted(messages: list, tools: list) -> dict[str, Any]:
@@ -371,7 +414,9 @@ class SessionTest(unittest.TestCase):
             seen.update(model=arguments[3], **options)
             return {"state": "received"}
 
-        config = {"grigori": {"model": "test/configured-1", "api_base": "https://x.test/v1"}}
+        routing = {"order": ["host-a"], "allow_fallbacks": False}
+        config = {"grigori": {"model": "test/configured-1", "api_base": "https://x.test/v1",
+                              "routing": routing}}
         with patch.object(cli.wagner, "section", lambda name, *rest: config.get(name, {})), \
                 patch.object(shamsiel, "run_session", run_session), \
                 patch.object(shamsiel, "read_env", lambda: {"GRIGORI_API_KEY": "k"}), \
@@ -379,10 +424,19 @@ class SessionTest(unittest.TestCase):
             base = ["--database", str(self.database), "agent", self.build_id[:8],
                     "--allow-old", "--reason", "pilot smoke test, not in frozen sample"]
             cli.main(base)
-            self.assertEqual((seen["model"], seen["model_source"], seen["provider"]),
-                             ("test/configured-1", "config.json", "https://x.test/v1"))
+            self.assertEqual((seen["model"], seen["model_source"], seen["provider"],
+                              seen["routing"]),
+                             ("test/configured-1", "config.json", "https://x.test/v1", routing))
             cli.main([*base, "--model", "test/local-2"])
-            self.assertEqual((seen["model"], seen["model_source"]), ("test/local-2", "--model"))
+            self.assertEqual((seen["model"], seen["model_source"], seen["routing"]),
+                             ("test/local-2", "--model", None))
+
+    def test_routing_must_be_null_or_an_object(self) -> None:
+        self.assertIsNone(shamsiel.check_routing(None))
+        for bad in ("mistral", ["mistral"], {}):
+            with self.assertRaises(shamsiel.AgentError):
+                shamsiel.check_routing(bad)
+        shamsiel.check_routing(cli.wagner.section("grigori").get("routing"))
 
     def test_checked_in_config_names_a_non_evaluated_model(self) -> None:
         model = cli.wagner.section("grigori")["model"]

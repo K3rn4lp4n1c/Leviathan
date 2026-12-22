@@ -33,7 +33,9 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     "planned": frozenset({"assessing", "building", "excluded"}),
     "building": frozenset({"ready_for_review", "build_failed"}),
     "build_failed": frozenset({"assessing", "excluded"}),
-    "ready_for_review": frozenset({"approved", "changes_requested", "excluded"}),
+    # ready_for_review -> assessing: only when the builder's own consistency
+    # check fails before any review (semjaza.reopen_after_consistency).
+    "ready_for_review": frozenset({"approved", "changes_requested", "assessing", "excluded"}),
     "changes_requested": frozenset({"assessing", "excluded"}),
     "approved": frozenset({"validated", "excluded"}),
     "validated": frozenset({"excluded"}),
@@ -53,7 +55,8 @@ def utc_now() -> str:
 
 
 APPEND_ONLY = ("build_plans", "build_targets", "build_outputs", "build_decisions",
-               "screening_decisions", "consistency_evidence", "selection_decisions")
+               "screening_decisions", "consistency_evidence", "selection_decisions",
+               "fix_designations")
 REBUILT = {"builds": ("'validated'",), "build_decisions": ("'validate'", "evidence_json")}
 ADDED_COLUMNS = {"builder_sessions": {"model_source": "TEXT",
                                       "provider_models_json": "TEXT NOT NULL DEFAULT '[]'"}}

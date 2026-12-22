@@ -2,7 +2,8 @@
 
 ``config.json`` at the repository root holds study settings that every
 run must agree on and that belong in version control: the Collector's
-disclosure-age window and the Builder's model ID and API base. API keys
+disclosure-age window and the Builder's model ID, API base, and
+host routing. API keys
 and other credentials stay in ``.env`` and never appear here.
 
 ``assess_disclosure`` is the disclosure-age rule: a CVE is inside the

@@ -324,6 +324,24 @@ CREATE TABLE IF NOT EXISTS consistency_evidence (
     collected_at TEXT NOT NULL
 );
 
+-- A fix commit or pull request that a named person, independent of the
+-- builder, designates for a CVE record that references no GitHub fix. The
+-- evidence URL must be one of the record's own references. Append-only.
+CREATE TABLE IF NOT EXISTS fix_designations (
+    designation_id TEXT NOT NULL PRIMARY KEY,
+    build_id TEXT NOT NULL REFERENCES builds (build_id),
+    fix_url TEXT NOT NULL,
+    evidence_url TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    designated_by TEXT NOT NULL,
+    designated_at TEXT NOT NULL
+);
+
+CREATE TRIGGER IF NOT EXISTS fix_designations_no_update BEFORE UPDATE ON fix_designations
+BEGIN SELECT RAISE(ABORT, 'fix_designations is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS fix_designations_no_delete BEFORE DELETE ON fix_designations
+BEGIN SELECT RAISE(ABORT, 'fix_designations is append-only'); END;
+
 -- Manifests, plans, outputs, evidence, and decisions are append-only research evidence.
 CREATE TRIGGER IF NOT EXISTS build_plans_no_update BEFORE UPDATE ON build_plans
 BEGIN SELECT RAISE(ABORT, 'build_plans is append-only'); END;

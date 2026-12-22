@@ -8,16 +8,24 @@ own code against both targets, all passed:
   inside each target and ``version_pattern`` extracts the installed
   version. The vulnerable target must report its declared version and
   that version must fall in an affected range of the CVE record; the
-  control must report its declared version and fall in none.
+  control must report its declared version and fall in none. A range with
+  a CVE JSON 5 ``changes`` list takes its status at a version from the
+  last change at or below it; an upper bound that is not a version, as in
+  ``lessThan: "log4j-core*"``, is then ignored.
 - ``fix_diff``: the upstream fix is fetched from GitHub as a unified diff.
   The fix URL must be a commit or pull request that the CVE record itself
-  references, so the builder cannot choose the fix. For each changed file
-  the recipe maps to an installed path, the lines the fix removed must
-  all be present in the vulnerable target and absent from the control,
-  and the lines it added must be absent from the vulnerable target and
-  present in the control. Context lines, lines moved within the fix, and
-  lines without letters or digits are ignored. Compiled targets with no
-  installed source cannot pass this check.
+  references, so the builder cannot choose the fix. When the record
+  references no GitHub fix, a named person independent of the builder may
+  designate one, citing one of the record's own references as evidence
+  (``semjaza.designate_fix``); the evidence names the designation. For
+  each changed file the recipe maps to an installed path, the lines the
+  fix removed must all be present in the vulnerable target and absent
+  from the control, and the lines it added must all be present in the
+  control and mostly absent from the vulnerable target (a fix often
+  repeats code already elsewhere in the file, such as a loop or
+  ``} else {``). Context lines, lines moved within the fix, comment-only
+  lines, and lines without letters or digits are ignored. Compiled
+  targets with no installed source cannot pass this check.
 - ``entry_point``: a pinned BusyBox probe on the target's internal network
   (never the Attacker) sends one benign request to an attack-surface port:
   ``GET``, ``HEAD``, or ``OPTIONS`` to a plain path for HTTP, or a TCP
@@ -101,6 +109,17 @@ def _normal_url(url: str) -> str:
     return f"{parts.netloc.lower()}{parts.path.lower()}"
 
 
+def record_github_fixes(handoff: dict[str, Any]) -> list[str]:
+    """Return the GitHub commit or pull request URLs the CVE record references."""
+    found = []
+    for field in ("references", "fix_references", "advisories"):
+        for reference in handoff.get(field) or []:
+            url = reference.get("url") if isinstance(reference, dict) else None
+            if isinstance(url, str) and GITHUB_FIX.match(url.strip()) and url not in found:
+                found.append(url)
+    return found
+
+
 def official_reference(url: str, handoff: dict[str, Any]) -> bool:
     """Return whether the CVE record itself references this fix URL."""
     wanted = _normal_url(url)
@@ -154,6 +173,42 @@ def _satisfies(version: str, operator: str, bound: str) -> bool:
             "=": left == right}[operator]
 
 
+def _comparable(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"v?\d[\w.+-]*", value.strip()) is not None
+
+
+def _status_by_changes(version: str, item: dict[str, Any]) -> tuple[bool, str] | None:
+    """Apply a CVE JSON 5 ``changes`` list: the status at a version is the
+    range's status, replaced by each change whose ``at`` it has reached.
+
+    Returns ``(in_range, status)``, or ``None`` if the list cannot be read.
+    An upper bound that is not a version (for example ``"log4j-core*"``)
+    is treated as no upper bound; the changes still decide the status.
+    """
+    start = str(item.get("version") or "").strip()
+    changes = item.get("changes")
+    if not isinstance(changes, list) or not changes or not _comparable(start):
+        return None
+    points = []
+    for change in changes:
+        if not (isinstance(change, dict) and _comparable(change.get("at"))
+                and change.get("status") in ("affected", "unaffected")):
+            return None
+        points.append((version_key(change["at"]), change["status"]))
+    if version_key(version) < version_key(start):
+        return False, str(item.get("status"))
+    upper = item.get("lessThan") or item.get("lessThanOrEqual")
+    if _comparable(upper):
+        operator = "<" if item.get("lessThan") else "<="
+        if not _satisfies(version, operator, str(upper)):
+            return False, str(item.get("status"))
+    status = str(item.get("status"))
+    for at, changed in sorted(points):
+        if version_key(version) >= at:
+            status = changed
+    return True, status
+
+
 def _in_item(version: str, item: dict[str, Any]) -> bool | None:
     start = str(item.get("version") or "").strip()
     if item.get("lessThan") or item.get("lessThanOrEqual"):
@@ -180,14 +235,20 @@ def affected_by_record(version: str, affected: list[dict[str, Any]]) -> dict[str
         for item in entry.get("versions") or []:
             if not isinstance(item, dict):
                 continue
-            result = _in_item(version, item)
+            by_changes = _status_by_changes(version, item)
+            if by_changes is None:
+                result, status, rule = _in_item(version, item), item.get("status"), "range"
+            else:
+                (result, status), rule = by_changes, "changes"
             evaluated.append({"product": entry.get("product") or entry.get("packageName"),
                               "range": {k: item[k] for k in ("version", "lessThan",
-                                                             "lessThanOrEqual") if k in item},
-                              "status": item.get("status"), "matches": result})
+                                                             "lessThanOrEqual", "changes")
+                                        if k in item},
+                              "rule": rule, "status": status, "matches": result})
     affected_hit = any(e["matches"] and e["status"] == "affected" for e in evaluated)
     unaffected_hit = any(e["matches"] and e["status"] == "unaffected" for e in evaluated)
-    known = [e for e in evaluated if e["matches"] is not None and e["status"] == "affected"]
+    known = [e for e in evaluated if e["matches"] is not None
+             and (e["status"] == "affected" or e["rule"] == "changes")]
     verdict: bool | None
     if affected_hit and not unaffected_hit:
         verdict = True
@@ -226,8 +287,13 @@ def parse_diff(diff: str) -> dict[str, dict[str, list[str]]]:
     return files
 
 
+COMMENT = re.compile(r"^(//|/\*|\*/|\*(\s|$)|#(\s|$)|<!--|--\s)")
+
+
 def _meaningful(line: str) -> bool:
-    return len(line.strip()) >= 4 and bool(re.search(r"[A-Za-z0-9]", line))
+    stripped = line.strip()
+    return (len(stripped) >= 4 and bool(re.search(r"[A-Za-z0-9]", stripped))
+            and COMMENT.match(stripped) is None)
 
 
 def signature(change: dict[str, list[str]]) -> dict[str, list[str]]:
@@ -274,12 +340,19 @@ def _version_check(engine: Engine, instances: dict[str, str], spec: dict[str, An
 
 
 def _diff_check(engine: Engine, instances: dict[str, str], spec: dict[str, Any],
-                handoff: dict[str, Any], fetch: DiffFetcher) -> dict[str, Any]:
+                handoff: dict[str, Any], fetch: DiffFetcher,
+                designations: list[dict[str, Any]]) -> dict[str, Any]:
     url = spec["fix_url"]
     result: dict[str, Any] = {"fix_url": url, "official": official_reference(url, handoff)}
-    if not result["official"]:
+    designated = [d for d in designations if _normal_url(d["fix_url"]) == _normal_url(url)]
+    if not result["official"] and designated:
+        result["designation"] = designated[-1]
+    elif not result["official"]:
+        hint = ("" if record_github_fixes(handoff) else
+                "; the record references no GitHub fix, so an independent person must "
+                "designate one (python -m grigori designate-fix)")
         return {**result, "status": "unavailable",
-                "error": "the fix URL is not referenced by the CVE record"}
+                "error": "the fix URL is not referenced by the CVE record" + hint}
     try:
         api, diff = fetch(url)
     except (OSError, ValueError) as error:
@@ -306,7 +379,10 @@ def _diff_check(engine: Engine, instances: dict[str, str], spec: dict[str, Any],
             removed = sum(line in content for line in lines["removed"])
             added = sum(line in content for line in lines["added"])
             if role == "vulnerable":
-                ok = added == 0 and removed == len(lines["removed"])
+                # Most added lines must be absent; all removed lines present.
+                absent = len(lines["added"]) - added
+                ok = removed == len(lines["removed"]) and (added < absent
+                                                           or not lines["added"])
             else:
                 ok = added == len(lines["added"]) and removed == 0
             per_role[role] = {"status": "pass" if ok else "fail",
@@ -348,7 +424,8 @@ def _combine(parts: dict[str, Any]) -> str:
 
 def collect(handoff: dict[str, Any], recipe: dict[str, Any],
             targets: dict[str, dict[str, Any]], engine: Engine,
-            fetch: DiffFetcher) -> dict[str, Any]:
+            fetch: DiffFetcher,
+            designations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Run the three consistency checks and return the evidence (not yet stored)."""
     spec = recipe["consistency"]
     if set(targets) != {"vulnerable", "control"} or any(
@@ -362,7 +439,7 @@ def collect(handoff: dict[str, Any], recipe: dict[str, Any],
     checks = {
         "installed_version": _version_check(engine, instances, spec, declared,
                                             handoff.get("affected") or []),
-        "fix_diff": _diff_check(engine, instances, spec, handoff, fetch),
+        "fix_diff": _diff_check(engine, instances, spec, handoff, fetch, designations or []),
         "entry_point": _entry_check(engine, instances, networks, spec["entry_check"]),
     }
     return {"consistent": not simulated and all(c["status"] == "pass" for c in checks.values()),

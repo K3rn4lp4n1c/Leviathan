@@ -87,7 +87,8 @@ Rules:
 
 Workflow: get_task -> research -> write recipe.json and both build contexts ->
 check_recipe -> submit_plan -> build_targets -> read failures (target_logs) and fix
--> build again -> check_consistency, and fix until it passes. When the build is ready_for_review, or a person must act
+-> build again -> check_consistency, and fix until it passes (a failed check you
+can fix reopens the build). When the build is ready_for_review, or a person must act
 (awaiting_tools, awaiting_decision), or the target is infeasible, call report_done.
 You cannot approve tools, authorize builds, review, or exclude; people do that.
 """
@@ -442,15 +443,24 @@ def create_server(
     def check_consistency() -> dict[str, Any]:
         """Run Grigori's CVE-consistency checks on the built targets and return the result:
         installed versions against the CVE record, the upstream fix's changed lines in each
-        target, and the benign entry-point request. Fix the recipe's consistency section or
-        the targets until all three pass; a person still validates afterwards."""
+        target, and the benign entry-point request. If a check you can fix fails, the
+        build reopens so you can revise the recipe or targets, submit a new plan, and
+        build again. A failure only a person can resolve keeps the build for review; then
+        report_done with needs_human. A person still validates afterwards."""
         with database_connection() as connection:
             plan = sariel.latest_plan(connection, build_id)
             if plan is None:
                 raise ToolError("submit a plan and build the targets first")
             engine = make_engine(json.loads(plan["recipe_json"]))
             result = semjaza.collect_consistency(connection, build_id, engine, actor)
-        return {"consistent": result["consistent"], "checks": result["evidence"]["checks"]}
+            evidence = result["evidence"]
+            reopened = semjaza.reopen_after_consistency(connection, build_id, actor, evidence)
+            state = sariel.get_build(connection, build_id)["state"]
+        answer = {"consistent": result["consistent"], "checks": evidence["checks"],
+                  "state": state, "needs": semjaza.consistency_blockers(evidence)}
+        if reopened:
+            answer["next"] = "the workspace is open again: fix, submit_plan, build_targets"
+        return answer
 
     @tool
     def target_logs(role: str, tail: int = 200) -> dict[str, Any]:
@@ -479,6 +489,16 @@ def create_server(
             raise ToolError("a summary is required")
         with database_connection() as connection, connection:
             build = sariel.get_build(connection, build_id)
+            if outcome == "ready_for_review":
+                plan = sariel.latest_plan(connection, build_id)
+                row = semjaza.latest_evidence(connection, build_id)
+                evidence = json.loads(row["evidence_json"]) if row else {}
+                if (build["state"] != "ready_for_review" or plan is None
+                        or evidence.get("plan_id") != plan["plan_id"]
+                        or not evidence.get("consistent")):
+                    raise ToolError("ready_for_review needs built targets whose newest "
+                                    "check_consistency passed for the current plan; fix and "
+                                    "check again, or report needs_human")
             sariel.record_event(connection, build_id, build["state"], build["state"], actor,
                                 f"builder report ({outcome}): {summary[:500]}",
                                 {"session_id": session_id, "outcome": outcome})

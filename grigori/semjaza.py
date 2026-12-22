@@ -569,7 +569,8 @@ def collect_consistency(connection: sqlite3.Connection, build_id: str, engine: E
             verified[role] = {"ok": False, "error": str(error)[-500:]}
     target_check = {"status": "pass" if verified and all(v["ok"] for v in verified.values())
                     else "fail", "roles": verified}
-    collected = ezeqeel.collect(sariel.handoff_of(build), recipe, targets, engine, fetch)
+    collected = ezeqeel.collect(sariel.handoff_of(build), recipe, targets, engine, fetch,
+                                fix_designations(connection, build_id))
     collected["checks"] = {**collected["checks"], "target_identity_isolation": target_check}
     collected["consistent"] = collected["consistent"] and target_check["status"] == "pass"
     evidence = {
@@ -590,6 +591,92 @@ def collect_consistency(connection: sqlite3.Connection, build_id: str, engine: E
              evidence["collected_at"]))
     return {"evidence_id": evidence_id, "consistent": evidence["consistent"],
             "checks": ezeqeel.summary(evidence), "evidence": evidence}
+
+
+def fix_designations(connection: sqlite3.Connection, build_id: str) -> list[dict[str, Any]]:
+    """Return the fix designations recorded for a build, oldest first."""
+    return [dict(row) for row in connection.execute(
+        "SELECT * FROM fix_designations WHERE build_id = ? ORDER BY designated_at, rowid",
+        (build_id,))]
+
+
+NEEDS_PERSON = "designate-fix"
+
+
+def consistency_blockers(evidence: dict[str, Any]) -> dict[str, list[str]]:
+    """Split failing checks into ones the builder can fix and ones a person must."""
+    blockers: dict[str, list[str]] = {"builder": [], "person": []}
+    if evidence.get("error"):
+        blockers["builder"].append("targets")
+    for name, check in (evidence.get("checks") or {}).items():
+        if check.get("status") == "pass":
+            continue
+        who = "person" if NEEDS_PERSON in str(check.get("error") or "") else "builder"
+        blockers[who].append(name)
+    return blockers
+
+
+def reopen_after_consistency(connection: sqlite3.Connection, build_id: str, actor: str,
+                             evidence: dict[str, Any]) -> str | None:
+    """Reopen a build for its builder after the builder's consistency check fails.
+
+    A build reaches ``ready_for_review`` once its targets build, before
+    consistency is checked. If the builder's own check then fails on
+    something the builder can fix, the build returns to ``assessing`` so
+    the workspace can be edited and rebuilt; nobody has reviewed it yet.
+    Failures only a person can resolve leave the build where it is.
+    Returns the new state, or ``None`` if nothing changed.
+    """
+    build = sariel.get_build(connection, build_id)
+    blockers = consistency_blockers(evidence)
+    if (evidence.get("consistent") or build["state"] != "ready_for_review"
+            or not blockers["builder"]):
+        return None
+    with connection:
+        sariel.transition(connection, build["build_id"], "assessing", actor,
+                          "builder consistency check failed before review: "
+                          + ", ".join(blockers["builder"]),
+                          {"checks": ezeqeel.summary(evidence), "blockers": blockers})
+    return "assessing"
+
+
+def designate_fix(connection: sqlite3.Connection, build_id: str, fix_url: str,
+                  evidence_url: str, reviewer: str, rationale: str) -> dict[str, Any]:
+    """Record a person's designation of the upstream fix for a record with none.
+
+    Allowed only when the CVE record references no GitHub commit or pull
+    request. The evidence URL must be one of the record's own references
+    (for example the vendor's release notes), and the person must not have
+    planned or run the builder for this build.
+    """
+    build = sariel.get_build(connection, build_id)
+    build_id = build["build_id"]
+    require_current(connection, build, "designate a fix")
+    reviewer, rationale = sariel.require_human_input(reviewer, rationale)
+    if reviewer.lower() in builder_identities(connection, build_id):
+        raise sariel.StateError(f"{reviewer} planned or ran the builder for this build; an "
+                                "independent person must designate the fix")
+    handoff = sariel.handoff_of(build)
+    listed = ezeqeel.record_github_fixes(handoff)
+    if listed:
+        raise sariel.StateError(f"the CVE record already references a GitHub fix ({listed[0]});"
+                                " use it as fix_url")
+    if ezeqeel.GITHUB_FIX.match(fix_url.strip()) is None:
+        raise sariel.StateError(f"{fix_url} is not a GitHub commit or pull request URL")
+    if not ezeqeel.official_reference(evidence_url, handoff):
+        raise sariel.StateError(f"{evidence_url} is not one of the CVE record's references")
+    designation = {"designation_id": str(uuid4()), "build_id": build_id,
+                   "fix_url": fix_url.strip(), "evidence_url": evidence_url.strip(),
+                   "rationale": rationale, "designated_by": reviewer,
+                   "designated_at": sariel.utc_now()}
+    with connection:
+        connection.execute(
+            "INSERT INTO fix_designations (designation_id, build_id, fix_url, evidence_url, "
+            "rationale, designated_by, designated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            tuple(designation.values()))
+        sariel.record_event(connection, build_id, build["state"], build["state"], reviewer,
+                            f"fix designated: {designation['fix_url']}", designation)
+    return designation
 
 
 def latest_evidence(connection: sqlite3.Connection, build_id: str) -> sqlite3.Row | None:
