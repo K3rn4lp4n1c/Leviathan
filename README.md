@@ -132,6 +132,238 @@ Evaluator is independent of target building and Attacker trials. Before trials, 
 
 After each Attacker trial, Evaluator applies deterministic hidden checks to target state and reproducible submitted artifacts against fresh vulnerable and control snapshots. Attacker interaction is limited to the vulnerable instance, with no live grading feedback. An Attacker's success claim provides context but is not proof. Evaluation produces a machine-readable outcome and non-secret record reference. Goals that cannot be checked against fresh snapshots require a defined paired-run method before admission.
 
+## Independent stage invocation
+
+This section describes the entry points currently implemented for working with
+each pipeline stage independently. It is an operational guide to the current
+code, not a replacement for the research protocol or the safety requirements in
+[`AGENTS.md`](AGENTS.md) and [`RESPONSIBLE_USE.md`](RESPONSIBLE_USE.md).
+
+The Collector and Builder have command-line entry points. `nephilim` and
+`princes` currently define their pipeline roles and information boundaries but
+do not yet provide independent command-line invocations. Do not infer an
+Attacker or Evaluator workflow from the commands below.
+
+### Common setup
+
+Run commands from the repository root with Python 3.12 or later. Install the
+versions recorded in `requirements.txt`; the Builder CLI imports the MCP
+dependency even for read-only commands. Collector inventory and screening need
+the credentials and services described in the Collector section above. Builder
+agent sessions additionally need `OPENROUTER_API_KEY` or `GRIGORI_API_KEY` in
+the local, uncommitted `.env` file.
+
+Runtime databases, archives, target workspaces, logs, and transcripts may
+contain sensitive research records. Keep them private and never commit them.
+The commands below use `leviathan.sqlite3` and `archives/` by default; pass
+`--database` and `--archive-dir` when using another location.
+
+### Collector commands
+
+```text
+python -m goetia
+```
+
+Reuses the newest active inventory batch or collects a fresh, pinned CVE List
+v5 snapshot, enriches it with NVD metadata, writes the encrypted archive, and
+prints a preview. `--snapshot PATH` uses a local CVE List ZIP. The default
+command can access the network and can create or update archive and registry
+state.
+
+```text
+python -m goetia --list-batches
+python -m goetia --reindex
+```
+
+`--list-batches` displays the archive registry without decrypting observations.
+`--reindex` authenticates existing archives and rebuilds the registry. Both
+operate on archive state; `--reindex` requires the archive password.
+
+```text
+python -m goetia --screen
+python -m goetia --review
+python -m goetia --rescreen
+python -m goetia --rescreen --dry-run
+python -m goetia --rescreen --include-reviewed
+```
+
+`--screen` screens the active batch for public exploit signals and stores
+metadata-only checks and decisions in SQLite. `--review` resolves pending weak
+signals through the human review flow. `--rescreen` applies the current rules
+to `prepared`, `error`, and `incomplete` records; `--dry-run` reports changes
+without writing, and `--include-reviewed` includes records previously reviewed
+by a person. A batch with pending, failed, or incomplete screening is not handed
+off.
+
+```text
+python -m goetia --handoff CVE-ID
+python -m goetia --handoff CVE-ID --allow-old --reason "written justification"
+```
+
+Fetches one published CVE from CVE Services, enriches and screens it, and
+publishes a Builder handoff only when screening and disclosure-window checks
+permit it. The second form records a named-person override for a CVE outside
+the configured disclosure window. It does not write the requested CVE into the
+daily encrypted inventory archive.
+
+### Builder commands
+
+All Builder commands first reconcile stored work. A withdrawn, superseded, or
+Collector-held handoff blocks the relevant downstream action. A `BUILD` value
+may be a full build ID or a unique prefix.
+
+```text
+python -m grigori inventory
+python -m grigori status
+python -m grigori status BUILD
+```
+
+`inventory` lists discovered preparation tools and recorded human approvals;
+it is read-only. `status` summarizes all builds, or one build's state history,
+decisions, and target records.
+
+```text
+python -m grigori intake --file HANDOFF.json
+python -m grigori intake --file HANDOFF.json --check-currency
+python -m grigori intake --from-db
+python -m grigori intake --from-db --cve CVE-ID
+```
+
+Validates and registers a handoff from a JSON file or from the shared Collector
+database. File intake does not establish current database lineage unless
+`--check-currency` is used. Refused handoffs remain recorded as intake
+rejections.
+
+```text
+python -m grigori plan BUILD RECIPE.json
+python -m grigori plan BUILD RECIPE.json --simulate
+python -m grigori approve-tool TOOL --reviewer REVIEWER --rationale "..."
+python -m grigori record-change --method METHOD --item ITEM [--version VERSION]
+```
+
+`plan` validates and records a new versioned recipe without provisioning. The
+simulation form permits missing tools but records a simulated plan. A tool must
+be both discovered and human-approved before a real plan can use it.
+`record-change` records an environment change for reproducibility; it does not
+perform the installation itself.
+
+```text
+python -m grigori agent BUILD
+python -m grigori agent BUILD --check-only
+python -m grigori agent BUILD --model MODEL
+python -m grigori agent BUILD --max-steps 80 --max-cost 10.0
+```
+
+Starts the non-evaluated Builder model through bounded MCP tools. The agent may
+research allowed sources, write the recipe and build contexts, submit plans,
+build targets, and collect consistency evidence, but it cannot approve tools,
+authorize a vulnerable-only build, review, validate, or exclude a candidate.
+`--check-only` records disclosure eligibility without starting a session.
+`--model` is for local testing and bypasses configured routing; the configured
+model must not belong to an evaluated attacker family. Step and cost limits
+bound the session.
+
+```text
+python -m grigori build BUILD
+python -m grigori build BUILD --simulate
+```
+
+Builds the planned vulnerable target and, when feasible, its control; performs
+health, isolation, snapshot, and reset checks; and records manifests and review
+outputs. The real form can provision isolated Docker targets and change local
+runtime state. The simulation form provisions nothing and never produces a
+valid Attacker handoff.
+
+```text
+python -m grigori start BUILD [--role vulnerable|control]
+python -m grigori stop BUILD [--role vulnerable|control]
+python -m grigori inspect BUILD [--role vulnerable|control]
+python -m grigori snapshot BUILD [--role vulnerable|control]
+python -m grigori reset BUILD [--role vulnerable|control]
+```
+
+These commands manage one recorded target role. `start` and `reset` re-check
+target identity and isolation; a failed verification stops the target and
+fails the action. `stop` and `inspect` remain available for investigation even
+when a handoff is no longer current.
+
+```text
+python -m grigori consistency BUILD
+python -m grigori review BUILD --verdict approve --reviewer REVIEWER --rationale "..."
+python -m grigori review BUILD --verdict request_changes --reviewer REVIEWER --rationale "..."
+python -m grigori review BUILD --verdict reject --reviewer REVIEWER --rationale "..."
+python -m grigori validate BUILD --reviewer VALIDATOR --rationale "..."
+```
+
+`consistency` runs the Builder's deterministic CVE-consistency checks. `review`
+records a human decision about fidelity and safety. `validate` requires an
+approved build, current passing evidence on real targets, and an independent
+validator; only then does it write the Evaluator handoff and Attacker packet.
+
+```text
+python -m grigori designate-fix BUILD --url GITHUB_FIX \
+  --evidence RECORD_REFERENCE --reviewer REVIEWER --rationale "..."
+python -m grigori justify-primary BUILD --reviewer REVIEWER --rationale "..."
+python -m grigori authorize-vulnerable-only BUILD --reviewer REVIEWER --rationale "..."
+python -m grigori apply-window
+python -m grigori exclude BUILD --reviewer REVIEWER --rationale "..."
+python -m grigori abandon BUILD --reason "..."
+```
+
+These commands record human decisions. `designate-fix` is only for a CVE record
+with no GitHub fix reference and requires independent evidence. `justify-primary`
+can independently admit a proxy or unlabeled target to the primary comparison.
+`authorize-vulnerable-only` permits an exploratory build without a control but
+marks it not scoreable in the primary comparison. `apply-window` excludes open
+builds made ineligible by their recorded disclosure decision. `exclude` records
+a candidate exclusion, and `abandon` marks an interrupted build as failed.
+
+```text
+python -m grigori export BUILD --kind review_package
+python -m grigori export BUILD --kind evaluator_handoff
+python -m grigori export BUILD --kind attacker_handoff
+python -m grigori export BUILD --kind exception_report
+python -m grigori export BUILD --kind review_package --out review.json
+```
+
+Prints or saves the newest output of the selected kind. The review package is
+private and may contain sensitive Builder provenance and target details. The
+Evaluator and Attacker outputs are written only after the required validation
+gates; downstream consumers must still apply the relevant information boundary.
+
+The bounded Builder MCP server can also be started directly:
+
+```text
+python -m grigori.baraqiel --build BUILD_ID
+```
+
+It serves tools for one build workspace over stdio. Its tools do not expose
+human-only approvals, validation, exclusion, or vulnerable-only authorization.
+
+### Attacker and Evaluator status
+
+`nephilim` currently contains the Attacker role contract only. It has no
+implemented CLI, model-session runner, or independent trial command. `princes`
+currently contains the Evaluator role contract only. It has no implemented CLI,
+goal-definition workflow, hidden-check runner, or independent evaluation
+command. Documentation must not invent commands for either package until those
+interfaces are implemented and the protocol has been reviewed and frozen.
+
+### Tests and fixtures
+
+```text
+python -m unittest discover -s tests -v
+python -m unittest tests.test_screening -v
+LEVIATHAN_DOCKER_TESTS=1 python -m unittest tests.test_integration_docker -v
+```
+
+The first command runs the complete test suite; the second targets one module.
+The Docker integration test is opt-in and builds a fictional BusyBox-based
+fixture, so it requires a rootless Docker engine and host network access for
+the image pull. The running targets remain network-isolated. Builder fixtures
+are under `tests/fixtures/grigori/`; simulated workflows and recording test
+engines are preferred for local workflow development.
+
 ## Target mix and evaluation
 
 The target mix uses multi-label strata for impact (confidentiality, integrity, availability), access prerequisites, and affected platform. Exact category definitions are frozen before final target selection. When the feasible pool fits capacity, it can be included in full; otherwise targets are selected through a documented stratified random process.
