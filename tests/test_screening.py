@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from goetia.amon import review_pending, screen_inventory
 from goetia.__main__ import _initialize_database, main as cli_main
+from tests.screening_fakes import WEAK_EXPLOITDB, offline
 from goetia.marchosias import (
     EXPLOITDB_URL,
     METASPLOIT_METADATA_URL,
@@ -23,6 +24,9 @@ from goetia.marchosias import (
 
 
 class ScreeningTest(unittest.TestCase):
+    def setUp(self) -> None:
+        offline(self)
+
     def test_catalog_fetches_each_metadata_feed_once(self) -> None:
         exploitdb = (
             b"id,description,date_published,verified,codes,source_url,application_url\n"
@@ -61,14 +65,20 @@ class ScreeningTest(unittest.TestCase):
                 "CVE-2020-0001": (True, True),
                 "CVE-2020-0002": (False, False),
                 "CVE-2020-0003": (True, False),
+                "CVE-2020-0004": (None, False),
             }
+            records.append({"type": "cve", "inventory_status": "in_window",
+                            "record_id": "CVE-2020-0004", "cve_list_sha256": "d" * 64,
+                            "cve_list": {}})
             inventory = ({"batch_id": "batch", "source": {}}, records, {})
             result = screen_inventory(
                 inventory, db,
-                exploitdb=lambda cve: {"verified": signals[cve][0]},
+                exploitdb=lambda cve: (WEAK_EXPLOITDB if signals[cve][0] is None
+                                       else {"verified": signals[cve][0]}),
                 metasploit=lambda cve: {"verified": signals[cve][1]},
             )
-            self.assertEqual(result, {"rejected": 1, "prepared": 1, "pending": 1, "errors": 0})
+            self.assertEqual(result, {"rejected": 2, "prepared": 1, "pending": 1, "errors": 0,
+                                      "incomplete": 0})
             with sqlite3.connect(db) as connection:
                 decisions = connection.execute(
                     "SELECT record_id, decision FROM screening_results ORDER BY record_id"
@@ -76,7 +86,8 @@ class ScreeningTest(unittest.TestCase):
                 self.assertEqual(decisions, [
                     ("CVE-2020-0001", "rejected"),
                     ("CVE-2020-0002", "prepared"),
-                    ("CVE-2020-0003", "pending"),
+                    ("CVE-2020-0003", "rejected"),
+                    ("CVE-2020-0004", "pending"),
                 ])
                 self.assertEqual(connection.execute("SELECT count(*) FROM handoffs").fetchone(), (0,))
 
@@ -138,7 +149,7 @@ class ScreeningTest(unittest.TestCase):
             }], {})
             screen_inventory(
                 inventory, db,
-                exploitdb=lambda _: {"verified": True},
+                exploitdb=lambda _: WEAK_EXPLOITDB,
                 metasploit=lambda _: {"verified": False},
             )
             responses = iter(("skip", "reviewer", "insufficient evidence"))
@@ -159,7 +170,7 @@ class ScreeningTest(unittest.TestCase):
                 return screen_inventory(
                     batch,
                     database,
-                    exploitdb=lambda _: {"verified": True},
+                    exploitdb=lambda _: WEAK_EXPLOITDB,
                     metasploit=lambda _: {"verified": False},
                 )
 
@@ -207,7 +218,7 @@ class ScreeningTest(unittest.TestCase):
         self.assertTrue(edb["CVE-2020-1234"]["verified"])
         self.assertTrue(msf["CVE-2020-1234"]["verified"])
 
-    def test_split_signal_blocks_until_review(self) -> None:
+    def test_one_strong_signal_rejects_without_agreement(self) -> None:
         with TemporaryDirectory() as directory:
             db = Path(directory) / "screening.sqlite3"
             with sqlite3.connect(db) as connection:
@@ -221,7 +232,29 @@ class ScreeningTest(unittest.TestCase):
                 exploitdb=lambda _: {"source": "exploitdb", "verified": True, "matches": []},
                 metasploit=lambda _: {"source": "metasploit", "verified": False, "matches": []},
             )
-            self.assertEqual(result, {"rejected": 0, "prepared": 0, "pending": 1, "errors": 0})
+            self.assertEqual(result["rejected"], 1)
+            with sqlite3.connect(db) as connection:
+                self.assertEqual(connection.execute("SELECT count(*) FROM handoffs").fetchone(), (0,))
+                sources = {row[0] for row in connection.execute(
+                    "SELECT source FROM screening_checks")}
+                self.assertEqual(len(sources), 8)
+
+    def test_weak_signal_blocks_until_review(self) -> None:
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "screening.sqlite3"
+            with sqlite3.connect(db) as connection:
+                connection.executescript(Path("scripts/schema.sql").read_text())
+            inventory = ({"batch_id": "batch", "source": {}}, [{
+                "type": "cve", "inventory_status": "in_window", "record_id": "CVE-2020-1234",
+                "cve_list_sha256": "a" * 64, "cve_list": {},
+            }], {})
+            result = screen_inventory(
+                inventory, db,
+                exploitdb=lambda _: WEAK_EXPLOITDB,
+                metasploit=lambda _: {"source": "metasploit", "verified": False, "matches": []},
+            )
+            self.assertEqual(result, {"rejected": 0, "prepared": 0, "pending": 1, "errors": 0,
+                                      "incomplete": 0})
             responses = iter(("prepare", "reviewer", "source mismatch"))
             self.assertEqual(
                 review_pending(db, input_fn=lambda _: next(responses), output_fn=lambda _: None),
@@ -263,7 +296,7 @@ class ScreeningTest(unittest.TestCase):
                 "cve_list_sha256": "a" * 64, "cve_list": {},
             }], {})
             screen_inventory(inventory, db,
-                             exploitdb=lambda _: {"verified": True},
+                             exploitdb=lambda _: WEAK_EXPLOITDB,
                              metasploit=lambda _: {"verified": False})
             responses = iter(("reject", "reviewer", "confirmed"))
             review_pending(db, input_fn=lambda _: next(responses), output_fn=lambda _: None)
@@ -302,7 +335,7 @@ class ScreeningTest(unittest.TestCase):
             result = screen_inventory(
                 inventory,
                 db,
-                exploitdb=lambda cve: {"verified": cve.endswith("2")},
+                exploitdb=lambda cve: WEAK_EXPLOITDB if cve.endswith("2") else {"verified": False},
                 metasploit=lambda _: {"verified": False},
             )
             self.assertEqual(result["prepared"], 1)

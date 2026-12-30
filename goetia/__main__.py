@@ -5,6 +5,7 @@ If the registry disagrees with the archived batches, run
 """
 
 import argparse
+import getpass
 import json
 import sqlite3
 import sys
@@ -12,9 +13,10 @@ from contextlib import closing
 from pathlib import Path
 
 from goetia import main as load_inventory
-from goetia.amon import review_pending, screen_inventory
+from goetia.amon import rescreen, review_pending, screen_inventory
 from goetia.astaroth import ArchiveError
 from goetia.paimon import read_password
+from goetia.vassago import RequestError, request_handoff
 from goetia.vepar import (
     discover_batches,
     load_registry,
@@ -44,6 +46,7 @@ def _initialize_database(database: Path) -> None:
         if (
             "'skipped'" in screening_sql
             and "'error'" in screening_sql
+            and "'incomplete'" in screening_sql
             and "revision" in screening_columns
         ):
             return
@@ -56,7 +59,7 @@ def _initialize_database(database: Path) -> None:
             "revision INTEGER NOT NULL DEFAULT 1, "
             "exploitdb_json TEXT NOT NULL, metasploit_json TEXT NOT NULL, "
             "decision TEXT NOT NULL CHECK (decision IN "
-            "('rejected', 'prepared', 'pending', 'skipped', 'error')), "
+            "('rejected', 'prepared', 'pending', 'skipped', 'error', 'incomplete')), "
             "UNIQUE (batch_id, record_id))"
         )
         revision_expression = "revision" if "revision" in screening_columns else "1"
@@ -87,11 +90,53 @@ def main(argv: list[str] | None = None) -> int:
     )
     action.add_argument("--screen", action="store_true", help="Screen the active batch metadata")
     action.add_argument("--review", action="store_true", help="Resolve pending screening reviews")
+    action.add_argument("--rescreen", action="store_true",
+                        help="Apply the current screening rules to prepared, error, "
+                             "and incomplete records")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="With --rescreen, report what would change without writing")
+    parser.add_argument("--include-reviewed", action="store_true",
+                        help="With --rescreen, also re-screen records a person reviewed")
+    action.add_argument("--handoff", metavar="CVE_ID",
+                        help="Fetch, screen, and hand off one named CVE")
+    parser.add_argument("--allow-old", action="store_true",
+                        help="With --handoff, publish a CVE outside the disclosure window "
+                             "(needs --reason; recorded with your user name)")
+    parser.add_argument("--reason", help="Written justification for --allow-old")
     parser.add_argument("--archive-dir", type=str, default="archives")
     parser.add_argument("--database", default="leviathan.sqlite3")
     args = parser.parse_args(argv)
     directory = Path(args.archive_dir)
     database = Path(args.database)
+    if args.rescreen:
+        try:
+            _initialize_database(database)
+            result = rescreen(database, dry_run=args.dry_run,
+                              include_reviewed=args.include_reviewed)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            print(f"Goetia: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
+    if (args.allow_old or args.reason) and not args.handoff:
+        print("Goetia: --allow-old and --reason are used only with --handoff", file=sys.stderr)
+        return 1
+    if args.allow_old != bool(args.reason):
+        print("Goetia: --allow-old needs --reason with a written justification",
+              file=sys.stderr)
+        return 1
+    if args.handoff:
+        try:
+            database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            database.touch(mode=0o600, exist_ok=True)
+            _initialize_database(database)
+            override = (getpass.getuser(), args.reason) if args.allow_old else None
+            result = request_handoff(args.handoff, database, override=override)
+        except (RequestError, OSError, sqlite3.Error, ValueError) as exc:
+            print(f"Goetia: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["handoff_id"] else 2
     if args.screen or args.review:
         try:
             database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

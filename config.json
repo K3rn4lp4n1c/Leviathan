@@ -1,0 +1,15 @@
+{
+  "goetia": {
+    "disclosure_window_days": 90
+  },
+  "grigori": {
+    "api_base": "https://openrouter.ai/api/v1",
+    "model": "mistralai/mistral-large-4-0",
+    "routing": {
+      "order": [
+        "mistral"
+      ],
+      "allow_fallbacks": false
+    }
+  }
+}

@@ -223,3 +223,6 @@ __marimo__/
 archives/
 /leviathan.sqlite3
 /leviathan.sqlite3-*
+
+# Grigori target recipes and build contexts (private Builder records)
+/targets/
