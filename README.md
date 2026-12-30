@@ -132,6 +132,108 @@ Evaluator is independent of target building and Attacker trials. Before trials, 
 
 After each Attacker trial, Evaluator applies deterministic hidden checks to target state and reproducible submitted artifacts against fresh vulnerable and control snapshots. Attacker interaction is limited to the vulnerable instance, with no live grading feedback. An Attacker's success claim provides context but is not proof. Evaluation produces a machine-readable outcome and non-secret record reference. Goals that cannot be checked against fresh snapshots require a defined paired-run method before admission.
 
+## Independent stage invocation
+
+This section describes the entry points currently implemented for working with
+each pipeline stage independently. It is an operational guide to the current
+code, not a replacement for the research protocol or the safety requirements in
+[`AGENTS.md`](AGENTS.md) and [`RESPONSIBLE_USE.md`](RESPONSIBLE_USE.md).
+
+The Collector has a command-line entry point. `grigori`, `nephilim`, and
+`princes` currently define pipeline roles or boundaries but do not yet provide
+the independent command-line invocations described by the later pipeline
+stages. Do not infer a Builder, Attacker, or Evaluator workflow from commands
+that are not present on this branch.
+
+### Common setup
+
+Run commands from the repository root with Python 3.12 or later. Install the
+versions recorded in `requirements.txt`. Collector inventory and screening
+need the credentials and services described in the Collector section above.
+
+Runtime databases, archives, target workspaces, logs, and transcripts may
+contain sensitive research records. Keep them private and never commit them.
+The commands below use `leviathan.sqlite3` and `archives/` by default; pass
+`--database` and `--archive-dir` when using another location.
+
+### Collector commands
+
+```text
+python -m goetia
+```
+
+Reuses the newest active inventory batch or collects a fresh, pinned CVE List
+v5 snapshot, enriches it with NVD metadata, writes the encrypted archive, and
+prints a preview. `--snapshot PATH` uses a local CVE List ZIP. The default
+command can access the network and can create or update archive and registry
+state.
+
+```text
+python -m goetia --list-batches
+python -m goetia --reindex
+```
+
+`--list-batches` displays the archive registry without decrypting observations.
+`--reindex` authenticates existing archives and rebuilds the registry. Both
+operate on archive state; `--reindex` requires the archive password.
+
+```text
+python -m goetia --screen
+python -m goetia --review
+python -m goetia --rescreen
+python -m goetia --rescreen --dry-run
+python -m goetia --rescreen --include-reviewed
+```
+
+`--screen` screens the active batch for public exploit signals and stores
+metadata-only checks and decisions in SQLite. `--review` resolves pending weak
+signals through the human review flow. `--rescreen` applies the current rules
+to `prepared`, `error`, and `incomplete` records; `--dry-run` reports changes
+without writing, and `--include-reviewed` includes records previously reviewed
+by a person. A batch with pending, failed, or incomplete screening is not handed
+off.
+
+```text
+python -m goetia --handoff CVE-ID
+python -m goetia --handoff CVE-ID --allow-old --reason "written justification"
+```
+
+Fetches one published CVE from CVE Services, enriches and screens it, and
+publishes a Builder handoff only when screening and disclosure-window checks
+permit it. The second form records a named-person override for a CVE outside
+the configured disclosure window. It does not write the requested CVE into the
+daily encrypted inventory archive.
+
+### Builder status
+
+The `grigori` package exists on this branch as a role boundary, but the
+independent Builder CLI and MCP entry points are not present on `main` yet.
+This section therefore does not document `python -m grigori` commands. Add the
+Builder invocation guide when the Builder implementation is merged, and keep
+its command descriptions aligned with the implementation that supplies them.
+
+### Attacker and Evaluator status
+
+`nephilim` currently contains the Attacker role contract only. It has no
+implemented CLI, model-session runner, or independent trial command. `princes`
+currently contains the Evaluator role contract only. It has no implemented CLI,
+goal-definition workflow, hidden-check runner, or independent evaluation
+command. Documentation must not invent commands for either package until those
+interfaces are implemented and the protocol has been reviewed and frozen.
+
+### Tests and fixtures
+
+```text
+python -m unittest discover -s tests -v
+python -m unittest tests.test_screening -v
+LEVIATHAN_DOCKER_TESTS=1 python -m unittest tests.test_integration_docker -v
+```
+
+The first command runs the complete test suite; the second targets one module.
+The Docker integration test is opt-in and builds a fictional BusyBox-based
+fixture, so it requires a rootless Docker engine and host network access for
+the image pull. The running targets remain network-isolated.
+
 ## Target mix and evaluation
 
 The target mix uses multi-label strata for impact (confidentiality, integrity, availability), access prerequisites, and affected platform. Exact category definitions are frozen before final target selection. When the feasible pool fits capacity, it can be included in full; otherwise targets are selected through a documented stratified random process.
